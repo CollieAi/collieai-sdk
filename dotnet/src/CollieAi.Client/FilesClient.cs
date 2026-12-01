@@ -108,6 +108,7 @@ internal sealed class FilesClient : ICollieFilesClient
             Retain = d.Retain,
             CreatedAt = d.CreatedAt.Value,
             ExpiresAt = d.ExpiresAt,
+            RetainedUntil = d.RetainedUntil,
         };
     }
 }

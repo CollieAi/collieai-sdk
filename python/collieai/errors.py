@@ -73,14 +73,15 @@ class ProviderStreamFactoryRequired(CollieError):
 
 
 class MaskedInputError(CollieError):
-    """The input policy MASKED this prompt, and the zero-arg provider factory
-    cannot receive the masked text — proceeding would send the ORIGINAL
-    (unmasked) prompt to the model, breaking the documented contract that
-    masked content never reaches it. Remedy: call ``moderate.input(...)``
-    yourself, build the provider stream over ``result.filtered_text`` (it can
-    legitimately be ``""`` — a full wipe), and pass ``input_result=result``
-    to the wrapper; the reused-result path is exempt from this check because
-    the caller demonstrably holds the filtered text."""
+    """The input policy MASKED this prompt or replaced values in it with
+    stand-ins, and the zero-arg provider factory cannot receive the filtered
+    text — proceeding would send the ORIGINAL prompt to the model, breaking
+    the documented contract that masked or replaced values never reach it.
+    Remedy: call ``moderate.input(...)`` yourself, build the provider stream
+    over ``result.filtered_text`` (it can legitimately be ``""`` — a full
+    wipe), and pass ``input_result=result`` to the wrapper; the reused-result
+    path is exempt from this check because the caller demonstrably holds the
+    filtered text."""
 
 
 # --- Chunk submission --------------------------------------------------------
@@ -175,3 +176,11 @@ class FileAnalysisUnavailable(CollieAPIError):
     off (HTTP 422, code ``file_analysis_unavailable``), or a job with
     attachments finished its input check without a ``file_result`` (code
     ``file_result_missing`` — a server that does not analyze files)."""
+
+
+class HistoryUnsupported(CollieAPIError):
+    """``moderate.input`` was given ``history``, and the server answered
+    without a ``pseudonymized`` field: it does not read ``history`` (a server
+    without stand-ins on the jobs API, or a job settled before it), so the
+    turns were not checked. Do not send them to your model as if they had
+    been. Code ``history_unsupported``."""

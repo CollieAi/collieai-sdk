@@ -465,6 +465,13 @@ internal sealed class StreamingClient : ICollieStreamingClient
                 "matches the precomputed result. Omit Context when reusing an already-computed result, or call " +
                 "Moderation.CheckInputAsync with the desired context.",
                 nameof(request));
+        // A result that reports stand-ins is restored by claiming its input
+        // check, which needs that check's job id.
+        bool standIns = request.InputResult?.Pseudonymized > 0;
+        if (standIns && string.IsNullOrEmpty(request.InputResult!.JobId))
+            throw new ArgumentException(
+                "InputResult reports stand-ins but has no JobId: the reply is restored only by claiming that input check.",
+                nameof(request));
 
         string? conversationId = Metadata.Normalize(request.ConversationId, nameof(request.ConversationId));
         string? correlationId = Metadata.Normalize(request.CorrelationId, nameof(request.CorrelationId));
@@ -499,6 +506,17 @@ internal sealed class StreamingClient : ICollieStreamingClient
                 RejectMaskedInput(request.Input, result.FilteredText);
         }
 
+        // Stand-ins: the reply is restored only
+        // by the input check's own table, which a session claiming that check
+        // copies. Claimed BEFORE the provider runs, so a 409 costs no spend.
+        StreamingSession? claim = null;
+        if (standIns)
+        {
+            claim = new StreamingSession(_c, request.Input, conversationId, correlationId, Wire.OriginProtectBuffered,
+                inputJobId: request.InputResult!.JobId);
+            await claim.CreateAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         // 2. Consume the entire provider response (factory runs once, after the gate).
         //    The factory call and GetAsyncEnumerator are INSIDE the try (v22): if
         //    the factory starts eager paid work and then throws, the finally must
@@ -527,13 +545,26 @@ internal sealed class StreamingClient : ICollieStreamingClient
                 await enumerator.DisposeAsync().ConfigureAwait(false);
         }
 
-        // 3. Submit the full response for outbound filtering (no webhook), poll.
-        var body = new JobCreateBody { MessageOutput = sb.ToString(), ConversationId = conversationId, CorrelationId = correlationId };
-        var (created, requestId) = await _c.RequestAsync<JobCreateResponseDto>(
-            HttpMethod.Post, "/v1/jobs", body, Wire.OriginProtectBuffered, cancellationToken).ConfigureAwait(false);
-        string? jobId = created.JobId;
-        if (string.IsNullOrEmpty(jobId))
-            throw new CollieApiException("Job creation did not return a job_id", code: "invalid_response");
+        // 3. Submit the full response for outbound filtering (no webhook), poll:
+        //    to the claimed session's /response, or as an output-only job.
+        string? jobId;
+        string? requestId;
+        if (claim is not null)
+        {
+            (jobId, requestId) = (claim.JobId!, claim.RequestId);
+            await _c.RequestAsync<JobCreateResponseDto>(
+                HttpMethod.Post, $"/v1/jobs/{jobId}/response", new JobResponseBody { Response = sb.ToString() },
+                Wire.OriginProtectBuffered, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var body = new JobCreateBody { MessageOutput = sb.ToString(), ConversationId = conversationId, CorrelationId = correlationId };
+            (JobCreateResponseDto created, requestId) = await _c.RequestAsync<JobCreateResponseDto>(
+                HttpMethod.Post, "/v1/jobs", body, Wire.OriginProtectBuffered, cancellationToken).ConfigureAwait(false);
+            jobId = created.JobId;
+            if (string.IsNullOrEmpty(jobId))
+                throw new CollieApiException("Job creation did not return a job_id", code: "invalid_response");
+        }
 
         JobStatusDto job = await PollBufferedAsync(jobId, Wire.OriginProtectBuffered, cancellationToken).ConfigureAwait(false);
         // Carry the input-phase context verdict onto the (output) result too.
@@ -608,21 +639,22 @@ internal sealed class StreamingClient : ICollieStreamingClient
     private static bool IsClaimRefusal(CollieApiException e) =>
         e.Code is "input_gate_stale" or "input_gate_unverifiable";
 
-    // Fail closed when the wrapper's OWN input gate masked the prompt (round
-    // 5): the provider factory closes over the ORIGINAL text, so proceeding
-    // would stream unmasked content to the model. `!=` (not null/empty
-    // checks): a full wipe to "" is a real mask verdict. The InputResult
-    // path is exempt — the caller demonstrably holds FilteredText.
+    // Fail closed when the wrapper's OWN input gate masked the prompt or
+    // replaced values in it with stand-ins (round 5): the provider factory
+    // closes over the ORIGINAL text, so proceeding would stream it to the
+    // model. `!=` (not null/empty checks): a full wipe to "" is a real mask
+    // verdict. The InputResult path is exempt — the caller demonstrably holds
+    // FilteredText.
     private static void RejectMaskedInput(string original, string? filtered)
     {
         if (filtered is not null && filtered != original)
         {
             throw new MaskedInputException(
-                "the input policy MASKED this prompt; the provider factory " +
-                "would stream the ORIGINAL (unmasked) text to the model. " +
-                "Call Moderation.CheckInputAsync yourself, build the " +
-                "provider stream over result.FilteredText, and pass " +
-                "InputResult = result to the wrapper.");
+                "the input policy MASKED this prompt or replaced values in it " +
+                "with stand-ins; the provider factory would stream the " +
+                "ORIGINAL text to the model. Call Moderation.CheckInputAsync " +
+                "yourself, build the provider stream over result.FilteredText, " +
+                "and pass InputResult = result to the wrapper.");
         }
     }
 

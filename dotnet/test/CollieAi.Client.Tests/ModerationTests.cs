@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using CollieAi;
 using Xunit;
 
@@ -461,5 +462,115 @@ public class ModerationTimeoutTests
         var result = await client.Moderation.CheckOutputAsync(
             new OutputModerationRequest { Response = "hi" });
         Assert.True(result.Allowed);
+    }
+}
+
+// history, Pseudonymized, FilteredHistory (stand-ins on the jobs API).
+public class HistoryModerationTests
+{
+    private static Func<RecordedRequest, int, ResponseSpec> Route(string statusBody) => (rec, _) =>
+    {
+        if (rec.Path == "/v1/jobs" && rec.Method == HttpMethod.Post)
+            return ResponseSpec.Ok(Bodies.JobCreated());
+        if (rec.Path.StartsWith("/v1/jobs/") && rec.Method == HttpMethod.Get)
+            return ResponseSpec.Ok(statusBody);
+        return ResponseSpec.Error(HttpStatusCode.NotFound, "not_found");
+    };
+
+    private static JsonElement HistoryVectors()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "history_cases.json");
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        return doc.RootElement.Clone();
+    }
+
+    private static IReadOnlyList<HistoryTurn> Turns(JsonElement array) =>
+        array.EnumerateArray()
+            .Select(t => new HistoryTurn { Role = t.GetProperty("role").GetString()!, Content = t.GetProperty("content").GetString()! })
+            .ToArray();
+
+    public static IEnumerable<object[]> HistoryCaseNames() =>
+        HistoryVectors().GetProperty("cases").EnumerateArray().Select(c => new object[] { c.GetProperty("name").GetString()! });
+
+    // The shared vectors: what the input check's stand-in fields resolve to,
+    // or the error they raise — identically in the three SDKs.
+    [Theory]
+    [MemberData(nameof(HistoryCaseNames))]
+    public async Task History_cases_match_the_shared_contract(string name)
+    {
+        JsonElement vectors = HistoryVectors();
+        JsonElement c = vectors.GetProperty("cases").EnumerateArray().Single(x => x.GetProperty("name").GetString() == name);
+        bool sendHistory = c.GetProperty("send_history").GetBoolean();
+        IReadOnlyList<HistoryTurn> history = Turns(vectors.GetProperty("history"));
+        var (client, handler) = TestClient.Create(Route(c.GetProperty("job").GetRawText()));
+        var request = new InputModerationRequest
+        {
+            Prompt = vectors.GetProperty("prompt").GetString(),
+            History = sendHistory ? history : null,
+        };
+        JsonElement expect = c.GetProperty("expect");
+        if (expect.TryGetProperty("error", out JsonElement error))
+        {
+            var exc = await Assert.ThrowsAnyAsync<CollieApiException>(() => client.Moderation.CheckInputAsync(request));
+            Assert.Equal(error.GetString(), exc.Code);
+            Assert.Equal(error.GetString() == "history_unsupported", exc is HistoryUnsupportedException);
+        }
+        else
+        {
+            var result = await client.Moderation.CheckInputAsync(request);
+            Assert.Equal(expect.GetProperty("allowed").GetBoolean(), result.Allowed);
+            JsonElement count = expect.GetProperty("pseudonymized");
+            Assert.Equal(count.ValueKind == JsonValueKind.Null ? null : count.GetInt32(), result.Pseudonymized);
+            JsonElement turns = expect.GetProperty("filtered_history");
+            if (turns.ValueKind == JsonValueKind.Null)
+                Assert.Null(result.FilteredHistory);
+            else
+                Assert.Equal(Turns(turns), result.FilteredHistory!);
+        }
+        using var body = JsonDocument.Parse(handler.Requests[0].Body);
+        if (sendHistory)
+            Assert.Equal(history, Turns(body.RootElement.GetProperty("history")));
+        else
+            Assert.False(body.RootElement.TryGetProperty("history", out _));
+    }
+
+    [Fact]
+    public async Task An_empty_history_is_sent()
+    {
+        var (client, handler) = TestClient.Create(Route(
+            "{\"status\":\"completed\",\"inbound_result\":{\"allowed\":true,\"blocked\":false,\"pseudonymized\":null,\"filtered_history\":null}}"));
+        await client.Moderation.CheckInputAsync(new InputModerationRequest { Prompt = "hi", History = Array.Empty<HistoryTurn>() });
+        using var body = JsonDocument.Parse(handler.Requests[0].Body);
+        Assert.Equal(0, body.RootElement.GetProperty("history").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task An_empty_history_from_a_server_without_the_field_is_unsupported()
+    {
+        var (client, _) = TestClient.Create(Route(Bodies.InboundAllowed()));
+        await Assert.ThrowsAsync<HistoryUnsupportedException>(() => client.Moderation.CheckInputAsync(
+            new InputModerationRequest { Prompt = "hi", History = Array.Empty<HistoryTurn>() }));
+    }
+
+    [Fact]
+    public async Task A_null_turn_is_refused_before_any_request()
+    {
+        var (client, handler) = TestClient.Create(Route(Bodies.InboundAllowed()));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.Moderation.CheckInputAsync(
+            new InputModerationRequest { Prompt = "hi", History = new HistoryTurn[] { null! } }));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task History_is_sent_as_a_copy_and_filtered_history_keeps_role_and_content()
+    {
+        var (client, handler) = TestClient.Create(Route(
+            "{\"status\":\"completed\",\"inbound_result\":{\"allowed\":true,\"blocked\":false,\"pseudonymized\":1,"
+            + "\"filtered_history\":[{\"role\":\"user\",\"content\":\"x\",\"name\":\"n\"}]}}"));
+        var turns = new List<HistoryTurn> { new() { Role = "user", Content = "a" } };
+        var result = await client.Moderation.CheckInputAsync(new InputModerationRequest { Prompt = "hi", History = turns });
+        using var body = JsonDocument.Parse(handler.Requests[0].Body);
+        Assert.Equal("[{\"role\":\"user\",\"content\":\"a\"}]", body.RootElement.GetProperty("history").GetRawText());
+        Assert.Equal(new[] { new HistoryTurn { Role = "user", Content = "x" } }, result.FilteredHistory!);
     }
 }

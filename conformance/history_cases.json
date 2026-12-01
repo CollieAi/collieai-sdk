@@ -1,0 +1,168 @@
+{
+  "note": "Cross-SDK vectors for the input check's stand-in fields (pseudonymization on the jobs API). Each case is the terminal job status a moderate.input call reads, whether the call sent `history` (the turns below), and what it MUST resolve to: the result's allowed, pseudonymized and filtered_history, or the error code it raises. Replayed by every SDK's moderate.input through a mocked transport (Python, Node, .NET). A call that sent history must never fall back to its own turns by mistake: a result without the `pseudonymized` key comes from a server that dropped the turns unread (history_unsupported); an allowed result that reports stand-ins (a count, 0 included) without the turns sent, role for role, is malformed (invalid_response), and so are turns beside a null or missing count, whatever was sent. A blocked result carries no turns. Hand-maintained.",
+  "prompt": "Please send it to anna.berg@example.com",
+  "history": [
+    {"role": "system", "content": "You are a support assistant."},
+    {"role": "user", "content": "My e-mail is anna.berg@example.com"},
+    {"role": "assistant", "content": "Thanks, I have noted anna.berg@example.com."}
+  ],
+  "cases": [
+    {
+      "name": "stand_ins_come_back_with_the_turns",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": 1, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "user", "content": "My e-mail is lena.voss@example.org"},
+        {"role": "assistant", "content": "Thanks, I have noted lena.voss@example.org."}
+      ]}},
+      "expect": {"allowed": true, "pseudonymized": 1, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "user", "content": "My e-mail is lena.voss@example.org"},
+        {"role": "assistant", "content": "Thanks, I have noted lena.voss@example.org."}
+      ]}
+    },
+    {
+      "name": "an_enforcing_rule_that_found_nothing_counts_zero",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to anna.berg@example.com", "triggered_rules": [], "pseudonymized": 0, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "user", "content": "My e-mail is anna.berg@example.com"},
+        {"role": "assistant", "content": "Thanks, I have noted anna.berg@example.com."}
+      ]}},
+      "expect": {"allowed": true, "pseudonymized": 0, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "user", "content": "My e-mail is anna.berg@example.com"},
+        {"role": "assistant", "content": "Thanks, I have noted anna.berg@example.com."}
+      ]}
+    },
+    {
+      "name": "no_enforcing_rule_reads_null_and_the_caller_sends_its_own_turns",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to anna.berg@example.com", "triggered_rules": [], "pseudonymized": null, "filtered_history": null}},
+      "expect": {"allowed": true, "pseudonymized": null, "filtered_history": null}
+    },
+    {
+      "name": "a_server_without_the_field_did_not_read_history",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to anna.berg@example.com", "triggered_rules": []}},
+      "expect": {"error": "history_unsupported"}
+    },
+    {
+      "name": "a_blocked_result_without_the_field_did_not_read_history_either",
+      "send_history": true,
+      "job": {"status": "inbound_blocked", "inbound_result": {"allowed": false, "blocked": true, "block_message": "blocked by policy", "triggered_rules": []}},
+      "expect": {"error": "history_unsupported"}
+    },
+    {
+      "name": "a_count_without_the_turns_is_malformed",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": 1, "filtered_history": null}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "a_count_with_fewer_turns_is_malformed",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": 1, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "user", "content": "My e-mail is lena.voss@example.org"}
+      ]}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "a_count_with_other_roles_is_malformed",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": 1, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "assistant", "content": "My e-mail is lena.voss@example.org"},
+        {"role": "assistant", "content": "Thanks, I have noted lena.voss@example.org."}
+      ]}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "a_zero_count_without_the_turns_is_malformed",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to anna.berg@example.com", "triggered_rules": [], "pseudonymized": 0, "filtered_history": null}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "a_zero_count_with_fewer_turns_is_malformed",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to anna.berg@example.com", "triggered_rules": [], "pseudonymized": 0, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."}
+      ]}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "turns_with_a_null_count_are_malformed",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to anna.berg@example.com", "triggered_rules": [], "pseudonymized": null, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "user", "content": "My e-mail is lena.voss@example.org"},
+        {"role": "assistant", "content": "Thanks, I have noted lena.voss@example.org."}
+      ]}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "turns_without_the_count_field_are_malformed",
+      "send_history": false,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to anna.berg@example.com", "triggered_rules": [], "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "user", "content": "My e-mail is lena.voss@example.org"},
+        {"role": "assistant", "content": "Thanks, I have noted lena.voss@example.org."}
+      ]}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "a_blocked_result_with_a_count_carries_no_turns",
+      "send_history": true,
+      "job": {"status": "inbound_blocked", "inbound_result": {"allowed": false, "blocked": true, "block_message": "blocked by policy", "triggered_rules": [], "pseudonymized": 1, "filtered_history": null}},
+      "expect": {"allowed": false, "pseudonymized": 1, "filtered_history": null}
+    },
+    {
+      "name": "a_count_that_is_a_string_is_malformed",
+      "send_history": false,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": "1"}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "a_count_that_is_a_boolean_is_malformed",
+      "send_history": false,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": true}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "a_negative_count_is_malformed",
+      "send_history": false,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": -1}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "a_turn_whose_content_is_not_text_is_malformed",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": 1, "filtered_history": [
+        {"role": "system", "content": "You are a support assistant."},
+        {"role": "user", "content": 42},
+        {"role": "assistant", "content": "Thanks, I have noted lena.voss@example.org."}
+      ]}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "turns_that_are_not_a_list_are_malformed",
+      "send_history": true,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": 1, "filtered_history": {"role": "user", "content": "My e-mail is lena.voss@example.org"}}},
+      "expect": {"error": "invalid_response"}
+    },
+    {
+      "name": "without_history_a_missing_field_reads_null",
+      "send_history": false,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to anna.berg@example.com", "triggered_rules": []}},
+      "expect": {"allowed": true, "pseudonymized": null, "filtered_history": null}
+    },
+    {
+      "name": "without_history_a_count_needs_no_turns",
+      "send_history": false,
+      "job": {"status": "completed", "inbound_result": {"allowed": true, "blocked": false, "filtered_content": "Please send it to lena.voss@example.org", "triggered_rules": [], "pseudonymized": 1, "filtered_history": null}},
+      "expect": {"allowed": true, "pseudonymized": 1, "filtered_history": null}
+    }
+  ]
+}

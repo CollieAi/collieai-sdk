@@ -161,6 +161,38 @@ it onto the relay frames.
 > **Until a policy enables context analysis**, `Context` is inert — a safe no-op
 > (`Status` is `not_provided` / `disabled`). Enable it per policy server-side.
 
+## Stand-ins (preview)
+
+Under a stand-in rule the input check replaces personal data and secrets with
+realistic stand-ins — in the prompt and in the earlier turns you send as
+`History` — and the reply comes back with your values restored. Send your
+model only what the check returned:
+
+```csharp
+// history: your transcript as your user saw it, List<HistoryTurn>
+var result = await collie.Moderation.CheckInputAsync(new InputModerationRequest
+{
+    Prompt = userPrompt, History = history, ConversationId = conversationId,
+});
+var messages = (result.FilteredHistory ?? history)
+    .Append(new HistoryTurn { Role = "user", Content = result.FilteredText ?? userPrompt })
+    .ToList();
+var reply = await collie.Streaming.ProtectBufferedAsync(new ProtectBufferedRequest
+{
+    Input = userPrompt, InputResult = result,
+    RawStreamFactory = ct => ModelDeltas(messages, ct),
+}); // reply.FilteredText: your values restored
+```
+
+`result.Pseudonymized` counts the values replaced (`null`: no rule enforces
+stand-ins — send your own turns). With `InputResult`, `ProtectBufferedAsync`
+and `ProtectStreamAsync` claim the input check and restore the reply; the
+result is single-use across both, so choose before claiming
+(`RequireStreaming = true` or preflight).
+`CheckInputAsync` throws `HistoryUnsupportedException` when the server does not
+read `History` (the turns were not checked). See
+https://docs.collieai.io/sdks/dotnet-sdk.
+
 ## Output moderation (text produced outside a wrapper)
 
 `ProtectStreamAsync`/`ProtectBufferedAsync` already moderate the streamed
@@ -337,7 +369,8 @@ decisions are **events** (`Blocked` / `InputBlocked`), not exceptions.
 | `ModerationException` | `CheckInputAsync` job died/timed out | Retry; not a policy block |
 | `ModerationTimeoutException` | A `ModerationException`: `TimeoutS` ran out (`JobId` names the job) | Retry, or raise `TimeoutS` |
 | `FileAnalysisUnavailableException` | A `CollieApiException`: file analysis is off, or the server ignored the attachments | Check without files, or enable file analysis |
-| `MaskedInputException` | the wrapper's own gate MASKED the prompt | Gate manually, build the factory over `FilteredText`, pass `InputResult` |
+| `MaskedInputException` | the wrapper's own gate MASKED the prompt or replaced values with stand-ins | Gate manually, build the factory over `FilteredText`, pass `InputResult` |
+| `HistoryUnsupportedException` | A `CollieApiException`: `CheckInputAsync` sent `History` and the server does not read it | Do not send those turns as checked |
 | `CollieApiException` | Unmapped HTTP / malformed body | Inspect `StatusCode` / `Code` |
 | `CollieConnectionException` | Transport failure before a response | Network/retry |
 

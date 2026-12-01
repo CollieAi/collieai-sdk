@@ -48,6 +48,22 @@ public sealed record InputModerationRequest
     /// deployment does not analyze files.
     /// </summary>
     public IReadOnlyList<string>? Attachments { get; init; }
+
+    /// <summary>
+    /// The earlier turns you will send your model with this prompt, oldest
+    /// first, as your user saw them. Under a stand-in rule they come back as
+    /// <see cref="InputModerationResult.FilteredHistory"/> and the prompt as
+    /// <see cref="InputModerationResult.FilteredText"/>: send your model those
+    /// two, never your own text. <see cref="InputModerationResult.Pseudonymized"/>
+    /// counts the values replaced; when it is null no rule enforces stand-ins
+    /// and <c>FilteredHistory</c> is null too — send your own turns. With
+    /// <c>History</c>, throws <see cref="HistoryUnsupportedException"/> when the
+    /// server does not read it (the turns were not checked), and
+    /// <see cref="CollieApiException"/> with code <c>invalid_response</c> when
+    /// an allowed result reports stand-ins without the turns sent. Null = not
+    /// sent; an empty list is sent.
+    /// </summary>
+    public IReadOnlyList<HistoryTurn>? History { get; init; }
 }
 
 /// <summary>
@@ -162,7 +178,18 @@ public sealed record ProtectStreamRequest
     /// retry this turn. The
     /// wrapper's masked-input fail-closed is also exempt here: you
     /// demonstrably hold <see cref="InputModerationResult.FilteredText"/>
-    /// and own what the factory streams.
+    /// and own what the factory streams. Under a stand-in rule, build the
+    /// provider stream over <see cref="InputModerationResult.FilteredHistory"/>
+    /// and <see cref="InputModerationResult.FilteredText"/>: the claimed
+    /// session restores your values in the safe deltas. Without
+    /// <c>InputResult</c>, an input with stand-ins throws
+    /// <see cref="MaskedInputException"/>. A stand-in result is single-use
+    /// across this wrapper and <c>ProtectBufferedAsync</c>: choose before
+    /// claiming (<see cref="RequireStreaming"/> = true throws
+    /// <see cref="BufferedFallbackRequiredException"/> before the claim, and
+    /// <c>ProtectBufferedAsync</c> then takes the same result); after
+    /// <see cref="ChunkStreamingUnsupportedException"/>, run
+    /// <c>CheckInputAsync</c> again first.
     /// </summary>
     public InputModerationResult? InputResult { get; init; }
 }
@@ -200,12 +227,20 @@ public sealed record ProtectBufferedRequest
     /// equal <see cref="Input"/> and <see cref="InputModerationResult.Allowed"/>
     /// must be true; requires <see cref="CheckInput"/> = true — combining it
     /// with <c>CheckInput = false</c> throws, same as on
-    /// <see cref="ProtectStreamRequest.InputResult"/>). Unlike the streaming
-    /// path this is a TRUSTED-CLIENT reuse, not the claim protocol: the
-    /// buffered path opens no streaming session and sends no
-    /// <c>input_job_id</c>, so the server neither verifies nor consumes the
-    /// result — no <c>input_gate_*</c> 409s can occur here, and
-    /// freshness/single-use are the caller's responsibility.</summary>
+    /// <see cref="ProtectStreamRequest.InputResult"/>). Without stand-ins
+    /// this is a TRUSTED-CLIENT reuse, not the claim protocol: the buffered
+    /// path sends the reply as an output-only job, so the server neither
+    /// verifies nor consumes the result — no <c>input_gate_*</c> 409s, and
+    /// freshness/single-use are the caller's responsibility. With stand-ins
+    /// (<see cref="InputModerationResult.Pseudonymized"/> greater than 0) the
+    /// reply must be restored from that input check, so the wrapper claims it
+    /// as <c>ProtectStreamAsync</c> does — a job with <c>input_job_id</c>,
+    /// created before the provider is called; its <c>input_gate_*</c> 409s
+    /// surface to your code — submits the whole reply to that job's
+    /// <c>/response</c>, and returns its result: <c>FilteredText</c> holds the
+    /// reply with your values restored. Such a result is single-use across
+    /// both wrappers: after <c>ProtectStreamAsync</c> claimed it, run
+    /// <c>CheckInputAsync</c> again.</summary>
     public InputModerationResult? InputResult { get; init; }
 }
 

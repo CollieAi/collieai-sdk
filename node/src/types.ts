@@ -53,6 +53,20 @@ export interface InputModerationResult {
    * extraction, detection and the decision they contribute. Null on a job
    * without attachments. Raw (snake_case) until the findings are typed. */
   fileResult?: Record<string, unknown> | null;
+  /** Stand-ins: the distinct values replaced in the prompt and `history`; 0
+   * when a stand-in rule enforces and found nothing; null when no rule
+   * enforces stand-ins (or the server does not report it). */
+  pseudonymized?: number | null;
+  /** The `history` turns in stand-in form, oldest first — send these to your
+   * model, then `filteredText`. Null when no rule enforces stand-ins: send
+   * your own turns. */
+  filteredHistory?: HistoryTurn[] | null;
+}
+
+/** One earlier turn of the conversation, as your model receives it. */
+export interface HistoryTurn {
+  role: "system" | "developer" | "user" | "assistant";
+  content: string;
 }
 
 /** An uploaded file's metadata (`collie.files`) — never its content. */
@@ -66,6 +80,9 @@ export interface FileObject {
   retain: boolean;
   createdAt: string;
   expiresAt: string | null;
+  /** While `state` is `retained_flagged`: kept for review until then.
+   * Optional, so objects built before it existed still type-check. */
+  retainedUntil?: string | null;
 }
 
 /** Result of `collie.moderate.output(...)`. No

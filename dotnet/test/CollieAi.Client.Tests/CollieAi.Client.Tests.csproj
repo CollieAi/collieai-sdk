@@ -23,6 +23,8 @@
     <None Include="..\..\..\conformance\poll_cases.json" Link="poll_cases.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- Shared cross-SDK verdict-resolution vectors (v24). -->
     <None Include="..\..\..\conformance\verdict_cases.json" Link="verdict_cases.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Shared cross-SDK vectors for the input check's stand-in fields. -->
+    <None Include="..\..\..\conformance\history_cases.json" Link="history_cases.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- Cross-language MCP canonical-form vectors (mcp-gateway §6.5, version mcpc1). -->
     <None Include="..\..\..\conformance\mcp_canonical_vectors.json" Link="mcp_canonical_vectors.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

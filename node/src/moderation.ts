@@ -6,10 +6,17 @@
  * `message_output`-only job polled to a terminal outbound state, evaluated
  * by OUTPUT-direction rules. */
 import type { CollieClient } from "./client.js";
-import { CollieApiError, CollieError, FileAnalysisUnavailable, ModerationError, ModerationTimeout } from "./errors.js";
+import {
+  CollieApiError,
+  CollieError,
+  FileAnalysisUnavailable,
+  HistoryUnsupported,
+  ModerationError,
+  ModerationTimeout,
+} from "./errors.js";
 import { deadlineSignal, isDeadlineAbort, PollPacer } from "./pacing.js";
 import { toContextResult, toTriggeredRule } from "./_map.js";
-import type { InputModerationResult, OutputModerationResult } from "./types.js";
+import type { HistoryTurn, InputModerationResult, OutputModerationResult } from "./types.js";
 
 const SDK_ORIGIN = "moderate.input";
 const SDK_ORIGIN_OUTPUT = "moderate.output";
@@ -70,6 +77,16 @@ function assertJsonSafeContext(value: unknown, path = "context"): void {
 export interface ModerateInputOptions {
   /** The text to check. May be omitted when there are `attachments`. */
   prompt?: string;
+  /** The earlier turns you will send your model with this prompt, oldest
+   * first, as your user saw them. Under a stand-in rule they come back as
+   * `result.filteredHistory` and the prompt as `result.filteredText`: send
+   * your model those two, never your own text. `result.pseudonymized`
+   * counts the values replaced; when it is null no rule enforces stand-ins
+   * and `filteredHistory` is null too — send your own turns. With `history`,
+   * throws `HistoryUnsupported` when the server does not read it (the turns
+   * were not checked), and `CollieApiError` with code `invalid_response`
+   * when an allowed result reports stand-ins without the turns sent. */
+  history?: HistoryTurn[];
   /** Structured data (object/array) or raw string analyzed alongside the
    * prompt. A structured value travels as JSON.
    * Inert until context analysis is enabled server-side. */
@@ -104,6 +121,7 @@ export interface ModerateOutputOptions {
 
 interface RunOptions {
   prompt?: string;
+  history?: HistoryTurn[];
   context?: unknown;
   contextFormat?: string;
   conversationId?: string;
@@ -123,6 +141,7 @@ export class ModerationClient {
     this.c._checkProject(opts.projectId);
     return this.run({
       prompt: opts.prompt,
+      history: opts.history,
       context: opts.context,
       contextFormat: opts.contextFormat,
       conversationId: opts.conversationId,
@@ -145,7 +164,12 @@ export class ModerationClient {
    * A policy block is a normal result (`blocked === true`). `filteredText`
    * carries the MASKED output — send it, not the original. Throws
    * `ModerationError` if the job dies (failed/expired) or polling times
-   * out. */
+   * out.
+   *
+   * This check has no input, so it restores nothing: a stand-in in
+   * `response` stays a stand-in (a stand-in rule acts as a mask rule here).
+   * Replies to a prompt checked with stand-ins go through
+   * `protectBuffered`/`protectStream` with `inputResult`. */
   async output(opts: ModerateOutputOptions): Promise<OutputModerationResult> {
     this.c._checkProject(opts.projectId);
     // Knob validation BEFORE the job is created (fail fast, no side
@@ -209,6 +233,7 @@ export class ModerationClient {
     const timeoutS = opts.timeoutS === undefined ? 30 : opts.timeoutS;
     PollPacer.validate(pollIntervalS, timeoutS);
     const attachments = validateAttachments(opts.prompt, opts.attachments);
+    const turns = copyHistory(opts.history);
     const body: Record<string, unknown> =
       opts.prompt !== undefined ? { message_input: opts.prompt, inbound_only: true } : { inbound_only: true };
     if (attachments.length > 0) {
@@ -232,6 +257,8 @@ export class ModerationClient {
       body.context = opts.context;
     }
     if (opts.contextFormat) body.context_format = opts.contextFormat;
+    // Sent only when given — an empty array included.
+    if (turns !== undefined) body.history = turns;
     if (opts.conversationId) body.conversation_id = opts.conversationId;
     if (opts.correlationId) body.correlation_id = opts.correlationId;
 
@@ -306,6 +333,7 @@ export class ModerationClient {
           requestId ?? this.c._requestId(jresp),
           jdata,
           attachments.length > 0,
+          turns,
         );
       }
       if (status === "failed" || status === "expired") {
@@ -366,6 +394,7 @@ function toModerationResult(
   requestId: string | null,
   jdata: Record<string, unknown>,
   attachmentsSent = false,
+  history?: Array<Record<string, unknown>>,
 ): InputModerationResult {
   try {
     const inbound = jdata.inbound_result;
@@ -403,6 +432,7 @@ function toModerationResult(
         code: "file_result_missing",
       });
     }
+    const privacy = privacyFields(jobId, ib, history, allowed);
     return {
       allowed,
       blocked: !allowed,
@@ -415,6 +445,8 @@ function toModerationResult(
       blockedBy: (jdata.blocked_by as string | null) ?? null,
       context,
       fileResult: isObject(jdata.file_result) ? (jdata.file_result as Record<string, unknown>) : null,
+      pseudonymized: privacy.pseudonymized,
+      filteredHistory: privacy.filteredHistory,
     };
   } catch (e) {
     if (e instanceof CollieError) throw e;
@@ -443,4 +475,77 @@ function validateAttachments(prompt: string | undefined, attachments: unknown): 
     throw new TypeError("attachments must be non-empty file id strings");
   }
   return [...files] as string[];
+}
+
+/** The turns as this call sends them: a copy, since the caller's array may
+ * change while the call runs. `undefined`/`null` = not sent. Refused locally
+ * when it is not an array of objects; the server validates the roles and the
+ * content. */
+function copyHistory(history: unknown): Array<Record<string, unknown>> | undefined {
+  if (history == null) return undefined;
+  if (!Array.isArray(history)) {
+    throw new TypeError("history must be an array of { role, content } turns");
+  }
+  if (!history.every(isObject)) {
+    throw new TypeError("each history turn must be an object with role and content");
+  }
+  return history.map((turn) => ({ ...(turn as Record<string, unknown>) }));
+}
+
+/** `pseudonymized` and `filtered_history` of an input check (stand-ins on the
+ * jobs API), parsed strictly — a plain Error is `invalid_response` — and
+ * checked against the `history` this call sent, so no caller falls back to
+ * its own turns by mistake: a result without the `pseudonymized` key comes
+ * from a server that dropped the turns unread; an allowed result that
+ * reports stand-ins (a count, 0 included) must carry the turns sent, role for
+ * role; turns beside a null or missing count are malformed whatever was sent.
+ * A blocked result carries no turns: the model is not called. */
+function privacyFields(
+  jobId: string,
+  ib: Record<string, unknown>,
+  history: Array<Record<string, unknown>> | undefined,
+  allowed: boolean,
+): { pseudonymized: number | null; filteredHistory: HistoryTurn[] | null } {
+  const hasCount = Object.prototype.hasOwnProperty.call(ib, "pseudonymized");
+  const count = ib.pseudonymized;
+  const turns = ib.filtered_history;
+  if (count != null && !(typeof count === "number" && Number.isInteger(count) && count >= 0)) {
+    throw new Error("pseudonymized is not a count");
+  }
+  if (
+    turns != null &&
+    !(
+      Array.isArray(turns) &&
+      turns.every((t) => isObject(t) && typeof t.role === "string" && typeof t.content === "string")
+    )
+  ) {
+    throw new Error("filtered_history is not a list of turns");
+  }
+  if (turns != null && count == null) {
+    // Turns come back only beside a count: null means no stand-in rule
+    // enforced, and then there are no turns in stand-in form to send.
+    throw new Error("filtered_history without a count");
+  }
+  const parsed = turns == null ? null : (turns as HistoryTurn[]);
+  if (history !== undefined) {
+    if (!hasCount) {
+      throw new HistoryUnsupported(
+        `job ${jobId}: the server did not read history — the turns were not checked`,
+        { code: "history_unsupported" },
+      );
+    }
+    if (
+      allowed &&
+      count !== null &&
+      (parsed === null ||
+        parsed.length !== history.length ||
+        parsed.some((t, i) => t.role !== history[i]?.role))
+    ) {
+      throw new Error("stand-ins reported without the turns sent");
+    }
+  }
+  return {
+    pseudonymized: hasCount ? (count as number | null) : null,
+    filteredHistory: parsed === null ? null : parsed.map((t) => ({ role: t.role, content: t.content })),
+  };
 }

@@ -37,7 +37,11 @@ public interface ICollieModerationClient
     /// <see cref="OutputModerationResult.FilteredText"/> carries the MASKED
     /// output — send it, not the original. Throws
     /// <see cref="ModerationException"/> if the job dies (failed/expired) or
-    /// polling times out.
+    /// polling times out. This check has no input, so it restores nothing: a
+    /// stand-in in the response stays a stand-in (a stand-in rule acts as a
+    /// mask rule here); replies to a prompt checked with stand-ins go through
+    /// <c>ProtectBufferedAsync</c> / <c>ProtectStreamAsync</c> with
+    /// <c>InputResult</c>.
     /// </summary>
     Task<OutputModerationResult> CheckOutputAsync(OutputModerationRequest request, CancellationToken cancellationToken = default);
 }
@@ -67,7 +71,8 @@ internal sealed class ModerationClient : ICollieModerationClient
         string? correlationId = Metadata.Normalize(request.CorrelationId, nameof(request.CorrelationId));
         return RunAsync(request.Prompt, request.Context, request.ContextFormat, conversationId, correlationId, Wire.OriginModerateInput, cancellationToken,
             attachments: request.Attachments,
-            timeoutS: request.TimeoutS ?? PollTimeoutS);
+            timeoutS: request.TimeoutS ?? PollTimeoutS,
+            history: request.History);
     }
 
     public Task<OutputModerationResult> CheckOutputAsync(OutputModerationRequest request, CancellationToken cancellationToken = default)
@@ -174,7 +179,7 @@ internal sealed class ModerationClient : ICollieModerationClient
         string? prompt, object? context, string? contextFormat,
         string? conversationId, string? correlationId, string origin, CancellationToken ct,
         double pollIntervalS = PollIntervalS, double timeoutS = PollTimeoutS,
-        IReadOnlyList<string>? attachments = null)
+        IReadOnlyList<string>? attachments = null, IReadOnlyList<HistoryTurn>? history = null)
     {
         // Knob validation BEFORE the job is created (fail fast, no side
         // effects). The knobs are internal constants today, so this guards
@@ -183,6 +188,10 @@ internal sealed class ModerationClient : ICollieModerationClient
         // A copy: the caller's list may change while the call runs.
         attachments = attachments?.ToArray();
         ValidateAttachments(prompt, attachments);
+        // A copy too; a null turn is refused locally, the rest by the server.
+        history = history?.ToArray();
+        if (history is not null && history.Any(t => t is null))
+            throw new ArgumentException("History turns must not be null.", nameof(history));
         // Context-analysis input surface.
         // Pre-serialize to a JsonElement with default options so customer keys
         // are preserved VERBATIM: the body serializer's SnakeCaseLower
@@ -215,6 +224,7 @@ internal sealed class ModerationClient : ICollieModerationClient
             CorrelationId = correlationId,
             Context = contextPayload,
             ContextFormat = contextFormat,
+            History = history,
         };
         bool attachmentsSent = attachments is { Count: > 0 };
         if (attachmentsSent)
@@ -301,7 +311,7 @@ internal sealed class ModerationClient : ICollieModerationClient
             }
             string? status = job.Status;
             if (status is not null && TerminalVerdict.Contains(status))
-                return ToResult(prompt ?? "", jobId, requestId ?? pollRequestId, job, attachmentsSent);
+                return ToResult(prompt ?? "", jobId, requestId ?? pollRequestId, job, attachmentsSent, history);
             if (status is not null && TerminalFailure.Contains(status))
                 throw new ModerationException($"Job {jobId} ended in terminal state '{status}' before an input verdict");
             await _c.PollDelay(pacer.NextSleep(job.SuggestedPollMs), ct).ConfigureAwait(false);
@@ -337,7 +347,7 @@ internal sealed class ModerationClient : ICollieModerationClient
     }
 
     private static InputModerationResult ToResult(string prompt, string jobId, string? requestId, JobStatusDto job,
-        bool attachmentsSent = false)
+        bool attachmentsSent = false, IReadOnlyList<HistoryTurn>? history = null)
     {
         // A terminal job must carry its inbound_result; a missing one is malformed,
         // not an implicit "allowed".
@@ -387,6 +397,7 @@ internal sealed class ModerationClient : ICollieModerationClient
             // one that does not know attachments ignores them.
             throw new FileAnalysisUnavailableException(
                 $"job {jobId} finished its input check without a file_result", code: "file_result_missing");
+        var (pseudonymized, filteredHistory) = PrivacyFields(jobId, inbound, history, allowed);
         return new InputModerationResult
         {
             Allowed = allowed,
@@ -404,8 +415,63 @@ internal sealed class ModerationClient : ICollieModerationClient
             BlockedBy = job.BlockedBy,
             Context = context,
             FileResult = fileResult,
+            Pseudonymized = pseudonymized,
+            FilteredHistory = filteredHistory,
         };
     }
+
+    // `pseudonymized` and `filtered_history` of an input check (stand-ins on
+    // the jobs API), parsed strictly and checked against the history this call
+    // sent, so no caller falls back to its own turns by mistake: a result
+    // without the `pseudonymized` key comes from a server that dropped the
+    // turns unread; an allowed result that reports stand-ins (a count, 0
+    // included) must carry the turns sent, role for role; turns beside a null
+    // or missing count are malformed whatever was sent. A blocked result
+    // carries no turns: the model is not called.
+    private static (int? Count, IReadOnlyList<HistoryTurn>? Turns) PrivacyFields(
+        string jobId, FilterResultDto inbound, IReadOnlyList<HistoryTurn>? history, bool allowed)
+    {
+        JsonElement count = inbound.Pseudonymized;
+        JsonElement turns = inbound.FilteredHistory;
+        bool hasCount = count.ValueKind != JsonValueKind.Undefined;
+        int? parsed = null;
+        if (count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out int n) && n >= 0)
+            parsed = n;
+        else if (hasCount && count.ValueKind != JsonValueKind.Null)
+            throw Malformed("pseudonymized is not a count");
+        List<HistoryTurn>? list = null;
+        if (turns.ValueKind == JsonValueKind.Array)
+        {
+            list = new List<HistoryTurn>();
+            foreach (JsonElement t in turns.EnumerateArray())
+            {
+                if (t.ValueKind != JsonValueKind.Object
+                    || !t.TryGetProperty("role", out JsonElement role) || role.ValueKind != JsonValueKind.String
+                    || !t.TryGetProperty("content", out JsonElement content) || content.ValueKind != JsonValueKind.String)
+                    throw Malformed("filtered_history is not a list of turns");
+                list.Add(new HistoryTurn { Role = role.GetString()!, Content = content.GetString()! });
+            }
+        }
+        else if (turns.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
+            throw Malformed("filtered_history is not a list of turns");
+        // Turns come back only beside a count: null means no stand-in rule
+        // enforced, and then there are no turns in stand-in form to send.
+        if (list is not null && parsed is null)
+            throw Malformed("filtered_history without a count");
+        if (history is not null)
+        {
+            if (!hasCount)
+                throw new HistoryUnsupportedException(
+                    $"job {jobId}: the server did not read history — the turns were not checked", code: "history_unsupported");
+            if (allowed && parsed is not null
+                && (list is null || !list.Select(t => t.Role).SequenceEqual(history.Select(t => t.Role), StringComparer.Ordinal)))
+                throw Malformed("stand-ins reported without the turns sent");
+        }
+        return (parsed, list);
+    }
+
+    private static CollieApiException Malformed(string detail) =>
+        new($"API returned a malformed moderation result ({detail})", code: "invalid_response");
 
     // Refused locally, before any request: no prompt and no attachments, an
     // empty file id.

@@ -35,12 +35,12 @@ export class PolicyNotStreamable extends PreflightError {}
 export class BufferedFallbackRequired extends CollieError {}
 export class ProviderStreamFactoryRequired extends CollieError {}
 
-/** The input policy MASKED this prompt, and the provider factory cannot
- * receive the masked text — proceeding would send the ORIGINAL prompt to the
- * model. Remedy: call `moderate.input` yourself, build the stream over
- * `result.filteredText` (it can legitimately be `""`), and pass
- * `inputResult: result` — that path is exempt because the caller
- * demonstrably holds the filtered text. */
+/** The input policy MASKED this prompt or replaced values in it with
+ * stand-ins, and the provider factory cannot receive the filtered text —
+ * proceeding would send the ORIGINAL prompt to the model. Remedy: call
+ * `moderate.input` yourself, build the stream over `result.filteredText` (it
+ * can legitimately be `""`), and pass `inputResult: result` — that path is
+ * exempt because the caller demonstrably holds the filtered text. */
 export class MaskedInputError extends CollieError {}
 
 // --- Chunk submission --------------------------------------------------------
@@ -94,3 +94,10 @@ export class ModerationTimeout extends ModerationError {
  * attachments finished its input check without a `file_result` (code
  * `file_result_missing` — a server that does not analyze files). */
 export class FileAnalysisUnavailable extends CollieApiError {}
+
+/** `moderate.input` was given `history`, and the server answered without a
+ * `pseudonymized` field: it does not read `history` (a server without
+ * stand-ins on the jobs API, or a job settled before it), so the turns were
+ * not checked. Do not send them to your model as if they had been. Code
+ * `history_unsupported`. */
+export class HistoryUnsupported extends CollieApiError {}
