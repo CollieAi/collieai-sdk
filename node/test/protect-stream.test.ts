@@ -1376,3 +1376,246 @@ test("the primary gate's InputBlocked event carries the verdict fields", async (
   expect(blocked.jobId).toBe("job_mod");
   expect(blocked.requestId).toBe("rid-9");
 });
+
+// ---------------------------------------------------------------------------
+// protectBuffered under stand-ins: the reply is restored through a session
+// that claims the input check
+// ---------------------------------------------------------------------------
+function claimBackend(opts: { claimError?: Response; responseError?: Response; outputBlocked?: boolean } = {}) {
+  const state = {
+    requests: [] as Array<[string, string, number, string | undefined]>,
+    created: [] as Array<Record<string, unknown>>,
+    responses: [] as Array<Record<string, unknown>>,
+    calls: 0,
+  };
+  const handler: Handler = (url, init) => {
+    const path = pathOf(url);
+    const method = init.method ?? "GET";
+    state.requests.push([method, path, state.calls, (init.headers as Record<string, string>)["x-collieai-sdk-origin"]]);
+    if (method === "POST" && path === "/v1/jobs") {
+      const body = bodyOf(init);
+      state.created.push(body);
+      if (opts.claimError) return opts.claimError;
+      if (body.input_job_id) return json(202, { job_id: "job_claim" }, { "x-request-id": "rid-claim" });
+      return json(202, { job_id: "job_buf" });
+    }
+    if (method === "POST" && path === "/v1/jobs/job_claim/response") {
+      state.responses.push(bodyOf(init));
+      return opts.responseError ?? json(202, { job_id: "job_claim", status: "processing_outbound" });
+    }
+    if (method === "GET" && (path === "/v1/jobs/job_claim" || path === "/v1/jobs/job_buf")) {
+      const blocked = Boolean(opts.outputBlocked);
+      return json(200, {
+        status: blocked ? "outbound_blocked" : "completed",
+        outbound_result: {
+          allowed: !blocked,
+          blocked,
+          block_message: blocked ? "output blocked" : null,
+          filtered_content: blocked ? null : path.endsWith("job_claim") ? "Your e-mail is anna@example.com" : "unrestored",
+          triggered_rules: [],
+        },
+      });
+    }
+    return json(404, { error: { message: "nf", type: "not_found" } });
+  };
+  return { handler, state };
+}
+
+function standInResult(pseudonymized: number | null = 1, jobId: string | null = "job_gate") {
+  return {
+    allowed: true,
+    blocked: false,
+    originalText: "My e-mail is anna@example.com",
+    filteredText: "My e-mail is lena@example.org",
+    triggeredRules: [],
+    jobId,
+    pseudonymized,
+  };
+}
+
+test("buffered stand-ins claim the input check and restore on /response", async () => {
+  const { handler, state } = claimBackend();
+  const r = await makeClient(handler).streaming.protectBuffered({
+    input: "My e-mail is anna@example.com",
+    rawStreamFactory: factoryOf(["Your e-mail is ", "lena@example.org"], state),
+    inputResult: standInResult(),
+    conversationId: "conv-1",
+    correlationId: "corr-1",
+  });
+  expect(r.blocked).toBe(false);
+  expect(r.inputBlocked).toBe(false);
+  expect(r.filteredText).toBe("Your e-mail is anna@example.com");
+  expect(r.jobId).toBe("job_claim");
+  expect(r.requestId).toBe("rid-claim");
+  expect(state.created).toEqual([
+    { message_input: "My e-mail is anna@example.com", input_job_id: "job_gate", conversation_id: "conv-1", correlation_id: "corr-1" },
+  ]);
+  expect(state.requests[0]?.slice(0, 3)).toEqual(["POST", "/v1/jobs", 0]);
+  expect(state.requests[1]?.slice(0, 3)).toEqual(["POST", "/v1/jobs/job_claim/response", 1]);
+  expect(state.responses).toEqual([{ response: "Your e-mail is lena@example.org" }]);
+  expect(state.calls).toBe(1);
+  expect(new Set(state.requests.map((q) => q[3]))).toEqual(new Set(["protect_buffered"]));
+});
+
+test("buffered stand-ins: a blocked reply is a blocked result", async () => {
+  const { handler, state } = claimBackend({ outputBlocked: true });
+  const r = await makeClient(handler).streaming.protectBuffered({
+    input: "My e-mail is anna@example.com",
+    rawStreamFactory: factoryOf(["bad"], state),
+    inputResult: standInResult(),
+  });
+  expect(r.blocked).toBe(true);
+  expect(r.inputBlocked).toBe(false);
+  expect(r.blockMessage).toBe("output blocked");
+  expect(r.jobId).toBe("job_claim");
+});
+
+for (const code of ["input_gate_stale", "input_gate_unverifiable", "input_gate_claimed"]) {
+  test(`buffered stand-ins: claim refusal ${code} surfaces before the provider`, async () => {
+    const { handler, state } = claimBackend({ claimError: errorJson(409, code) });
+    const err = await makeClient(handler)
+      .streaming.protectBuffered({
+        input: "My e-mail is anna@example.com",
+        rawStreamFactory: factoryOf(["never"], state),
+        inputResult: standInResult(),
+      })
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(err).toBeInstanceOf(CollieApiError);
+    expect((err as CollieApiError).code).toBe(code);
+    expect(state.calls).toBe(0);
+    expect(state.requests.map((q) => q.slice(0, 2))).toEqual([["POST", "/v1/jobs"]]);
+  });
+}
+
+test("buffered stand-ins: a refused /response throws", async () => {
+  const { handler, state } = claimBackend({ responseError: errorJson(400, "bad_request") });
+  const err = await makeClient(handler)
+    .streaming.protectBuffered({
+      input: "My e-mail is anna@example.com",
+      rawStreamFactory: factoryOf(["x"], state),
+      inputResult: standInResult(),
+    })
+    .then(
+      () => null,
+      (e: unknown) => e,
+    );
+  expect((err as CollieApiError).statusCode).toBe(400);
+  expect(state.requests.some((q) => q[0] === "GET")).toBe(false);
+});
+
+for (const pseudonymized of [0, null]) {
+  test(`buffered without stand-ins (${pseudonymized}) keeps the output-only job`, async () => {
+    const { handler, state } = claimBackend();
+    const r = await makeClient(handler).streaming.protectBuffered({
+      input: "My e-mail is anna@example.com",
+      rawStreamFactory: factoryOf(["Your e-mail is ", "anna@example.com"], state),
+      inputResult: standInResult(pseudonymized),
+    });
+    expect(r.jobId).toBe("job_buf");
+    expect(r.filteredText).toBe("unrestored");
+    expect(state.created).toEqual([{ message_output: "Your e-mail is anna@example.com" }]);
+    expect(state.responses).toEqual([]);
+  });
+}
+
+for (const jobId of [null, ""]) {
+  test(`buffered stand-ins without a job id (${JSON.stringify(jobId)}) are refused before any request`, async () => {
+    const { handler, state } = claimBackend();
+    await expect(
+      makeClient(handler).streaming.protectBuffered({
+        input: "My e-mail is anna@example.com",
+        rawStreamFactory: factoryOf(["never"], state),
+        inputResult: standInResult(1, jobId),
+      }),
+    ).rejects.toBeInstanceOf(TypeError);
+    expect(state.requests).toEqual([]);
+    expect(state.calls).toBe(0);
+  });
+}
+
+test("buffered result without stand-ins or a job id is still accepted", async () => {
+  const { handler, state } = claimBackend();
+  const r = await makeClient(handler).streaming.protectBuffered({
+    input: "My e-mail is anna@example.com",
+    rawStreamFactory: factoryOf(["x"], state),
+    inputResult: standInResult(null, null),
+  });
+  expect(r.jobId).toBe("job_buf");
+});
+
+for (const wrapper of ["stream", "buffered"]) {
+  test(`own gate with stand-ins refuses before the provider (${wrapper})`, async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const handler: Handler = (url, init) => {
+      const path = pathOf(url);
+      const method = init.method ?? "GET";
+      if (method === "POST" && path === "/v1/jobs") {
+        created.push(bodyOf(init));
+        return json(202, { job_id: "job_mod" });
+      }
+      if (method === "GET" && path === "/v1/jobs/job_mod") {
+        return json(200, {
+          status: "completed",
+          inbound_result: {
+            allowed: true,
+            blocked: false,
+            triggered_rules: [],
+            filtered_content: "My e-mail is lena@example.org",
+            pseudonymized: 1,
+          },
+        });
+      }
+      return json(404, { error: { message: "nf", type: "not_found" } });
+    };
+    const collie = makeClient(handler);
+    const state = { calls: 0 };
+    const input = "My e-mail is anna@example.com";
+    const run =
+      wrapper === "stream"
+        ? collect(collie.streaming.protectStream({ input, rawStreamFactory: factoryOf(["never"], state) }))
+        : collie.streaming.protectBuffered({ input, rawStreamFactory: factoryOf(["never"], state) });
+    const err = await run.then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(MaskedInputError);
+    expect(String((err as Error).message)).toContain("stand-ins");
+    expect(state.calls).toBe(0);
+    expect(created.map((b) => b.inbound_only)).toEqual([true]);
+  });
+}
+
+test("buffered output-only job carries the conversation and correlation ids, and omits empty ones", async () => {
+  for (const [conversationId, correlationId, expected] of [
+    ["conv-1", "corr-1", { message_output: "x", conversation_id: "conv-1", correlation_id: "corr-1" }],
+    ["", "", { message_output: "x" }],
+  ] as Array<[string, string, Record<string, unknown>]>) {
+    const { handler, state } = claimBackend();
+    await makeClient(handler).streaming.protectBuffered({
+      input: "hi",
+      rawStreamFactory: factoryOf(["x"], state),
+      checkInput: false,
+      conversationId,
+      correlationId,
+    });
+    expect(state.created).toEqual([expected]);
+  }
+});
+
+test("buffered output-only create without a job_id is invalid_response", async () => {
+  const handler: Handler = (url, init) =>
+    (init.method ?? "GET") === "POST" && pathOf(url) === "/v1/jobs"
+      ? json(202, { status: "processing_outbound" })
+      : json(404, { error: { message: "nf", type: "not_found" } });
+  const err = await makeClient(handler)
+    .streaming.protectBuffered({ input: "hi", rawStreamFactory: factoryOf(["x"]), checkInput: false })
+    .then(
+      () => null,
+      (e: unknown) => e,
+    );
+  expect(err).toBeInstanceOf(CollieApiError);
+  expect((err as CollieApiError).code).toBe("invalid_response");
+});

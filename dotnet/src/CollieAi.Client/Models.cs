@@ -68,6 +68,27 @@ public sealed record InputModerationResult
     /// attachments. Raw (snake_case JSON) until the findings are typed.
     /// </summary>
     public IReadOnlyDictionary<string, JsonElement>? FileResult { get; init; }
+    /// <summary>
+    /// Stand-ins: the distinct values replaced in the prompt and the history; 0
+    /// when a stand-in rule enforces and found nothing; null when no rule
+    /// enforces stand-ins (or the server does not report it).
+    /// </summary>
+    public int? Pseudonymized { get; init; }
+    /// <summary>
+    /// The <see cref="InputModerationRequest.History"/> turns in stand-in form,
+    /// oldest first — send these to your model, then <see cref="FilteredText"/>.
+    /// Null when no rule enforces stand-ins: send your own turns.
+    /// </summary>
+    public IReadOnlyList<HistoryTurn>? FilteredHistory { get; init; }
+}
+
+/// <summary>One earlier turn of the conversation, as your model receives it.</summary>
+public sealed record HistoryTurn
+{
+    /// <summary>"system", "developer", "user" or "assistant".</summary>
+    public required string Role { get; init; }
+    /// <summary>The turn's text.</summary>
+    public required string Content { get; init; }
 }
 
 /// <summary>An uploaded file's metadata (<c>collie.Files</c>) — never its content.</summary>
@@ -83,7 +104,7 @@ public sealed record FileObject
     public string? Filename { get; init; }
     /// <summary>The media type sent with the upload.</summary>
     public string? DeclaredMediaType { get; init; }
-    /// <summary>uploaded, leased, delete_requested, release_pending, deleted, expired, …</summary>
+    /// <summary>uploaded, leased, delete_requested, retained_flagged, release_pending, deleted, expired, …</summary>
     public required string State { get; init; }
     /// <summary>Whether the bytes are kept for the upload TTL after the last job releases them.</summary>
     public bool Retain { get; init; }
@@ -91,6 +112,8 @@ public sealed record FileObject
     public DateTimeOffset CreatedAt { get; init; }
     /// <summary>When an unattached upload expires.</summary>
     public DateTimeOffset? ExpiresAt { get; init; }
+    /// <summary>While <see cref="State"/> is <c>retained_flagged</c>: kept for review until then.</summary>
+    public DateTimeOffset? RetainedUntil { get; init; }
 }
 
 /// <summary>

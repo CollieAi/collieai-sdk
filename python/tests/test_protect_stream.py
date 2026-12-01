@@ -1789,3 +1789,227 @@ async def test_buffered_result_carries_request_id_and_input_blocked_by(build_cli
     )
     assert result.blocked and result.blocked_by == "prompt"
     assert result.request_id == "rid-77"
+
+
+# --------------------------------------------------------------------------
+# protect_buffered under stand-ins: the reply is restored through a session
+# that claims the input check
+# --------------------------------------------------------------------------
+def make_claim_backend(*, claim_error=None, response_error=None, output_blocked=False,
+                       restored="Your e-mail is anna@example.com"):
+    """The claimed session `job_claim`: created with input_job_id, takes the
+    reply on /response, answers its restored outbound result. Every request
+    is logged in order, with whether the provider had run by then."""
+    state = {"requests": [], "factory_calls": 0, "created_jobs": [], "responses": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        state["requests"].append((request.method, path, state["factory_calls"],
+                                  request.headers.get("X-CollieAi-SDK-Origin")))
+        if request.method == "POST" and path == "/v1/jobs":
+            body = body_of(request)
+            state["created_jobs"].append(body)
+            if claim_error is not None:
+                return claim_error
+            if body.get("input_job_id"):
+                return httpx.Response(202, json={"job_id": "job_claim", "status": "awaiting_response"},
+                                      headers={"x-request-id": "rid-claim"})
+            return httpx.Response(202, json={"job_id": "job_buf"})
+        if request.method == "POST" and path == "/v1/jobs/job_claim/response":
+            state["responses"].append(body_of(request))
+            if response_error is not None:
+                return response_error
+            return httpx.Response(202, json={"job_id": "job_claim", "status": "processing_outbound"})
+        if request.method == "GET" and path in ("/v1/jobs/job_claim", "/v1/jobs/job_buf"):
+            outbound = {
+                "allowed": not output_blocked, "blocked": output_blocked,
+                "block_message": "output blocked" if output_blocked else None,
+                "filtered_content": None if output_blocked else (
+                    restored if path.endswith("job_claim") else "unrestored"),
+                "triggered_rules": [],
+            }
+            return httpx.Response(200, json={
+                "job_id": path.rsplit("/", 1)[-1],
+                "status": "outbound_blocked" if output_blocked else "completed",
+                "outbound_result": outbound,
+            })
+        return httpx.Response(404, json={"error": {"message": "nf", "type": "not_found"}})
+
+    return handler, state
+
+
+def stand_in_result(pseudonymized=1, job_id="job_gate"):
+    return InputModerationResult(
+        allowed=True, blocked=False, original_text="My e-mail is anna@example.com",
+        filtered_text="My e-mail is lena@example.org", job_id=job_id,
+        pseudonymized=pseudonymized,
+    )
+
+
+@pytest.mark.asyncio
+async def test_buffered_stand_ins_claim_the_input_check_and_restore_on_response(build_client):
+    handler, state = make_claim_backend()
+    collie = build_client(handler)
+    result = await collie.streaming.protect_buffered(
+        input="My e-mail is anna@example.com",
+        raw_stream_factory=make_factory(["Your e-mail is ", "lena@example.org"], state),
+        input_result=stand_in_result(),
+        conversation_id="conv-1", correlation_id="corr-1",
+    )
+    assert result.blocked is False and result.input_blocked is False
+    assert result.filtered_text == "Your e-mail is anna@example.com"
+    assert result.job_id == "job_claim" and result.request_id == "rid-claim"
+    # One create — the claim, with the gate's id and the original text —
+    # BEFORE the provider ran; then the reply on that job's /response.
+    assert state["created_jobs"] == [{
+        "message_input": "My e-mail is anna@example.com", "input_job_id": "job_gate",
+        "conversation_id": "conv-1", "correlation_id": "corr-1",
+    }]
+    assert state["requests"][0][:3] == ("POST", "/v1/jobs", 0)
+    assert state["requests"][1][:3] == ("POST", "/v1/jobs/job_claim/response", 1)
+    assert state["responses"] == [{"response": "Your e-mail is lena@example.org"}]
+    assert state["factory_calls"] == 1
+    assert {r[3] for r in state["requests"]} == {"protect_buffered"}
+
+
+@pytest.mark.asyncio
+async def test_buffered_stand_ins_blocked_reply_is_a_blocked_result(build_client):
+    handler, state = make_claim_backend(output_blocked=True)
+    collie = build_client(handler)
+    result = await collie.streaming.protect_buffered(
+        input="My e-mail is anna@example.com",
+        raw_stream_factory=make_factory(["bad"], state), input_result=stand_in_result(),
+    )
+    assert result.blocked is True and result.input_blocked is False
+    assert result.block_message == "output blocked" and result.job_id == "job_claim"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["input_gate_stale", "input_gate_unverifiable", "input_gate_claimed"])
+async def test_buffered_stand_ins_claim_refusal_surfaces_before_the_provider(build_client, code):
+    """The claim's 409s come before any provider spend and surface to the
+    caller — no re-gate, no fallback to an output-only job."""
+    handler, state = make_claim_backend(claim_error=error_response(409, code))
+    collie = build_client(handler)
+    with pytest.raises(CollieAPIError) as excinfo:
+        await collie.streaming.protect_buffered(
+            input="My e-mail is anna@example.com",
+            raw_stream_factory=make_factory(["never"], state), input_result=stand_in_result(),
+        )
+    assert excinfo.value.code == code
+    assert state["factory_calls"] == 0
+    assert [r[:2] for r in state["requests"]] == [("POST", "/v1/jobs")]
+
+
+@pytest.mark.asyncio
+async def test_buffered_stand_ins_response_refusal_raises(build_client):
+    handler, state = make_claim_backend(response_error=error_response(400, "bad_request"))
+    collie = build_client(handler)
+    with pytest.raises(CollieAPIError) as excinfo:
+        await collie.streaming.protect_buffered(
+            input="My e-mail is anna@example.com",
+            raw_stream_factory=make_factory(["x"], state), input_result=stand_in_result(),
+        )
+    assert excinfo.value.status_code == 400
+    assert not any(r[0] == "GET" for r in state["requests"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pseudonymized", [0, None])
+async def test_buffered_without_stand_ins_keeps_the_output_only_job(build_client, pseudonymized):
+    handler, state = make_claim_backend()
+    collie = build_client(handler)
+    result = await collie.streaming.protect_buffered(
+        input="My e-mail is anna@example.com",
+        raw_stream_factory=make_factory(["Your e-mail is ", "anna@example.com"], state),
+        input_result=stand_in_result(pseudonymized=pseudonymized),
+    )
+    assert result.job_id == "job_buf" and result.filtered_text == "unrestored"
+    assert state["created_jobs"] == [{"message_output": "Your e-mail is anna@example.com"}]
+    assert state["responses"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_id", [None, ""])
+async def test_buffered_stand_ins_without_a_job_id_are_refused_before_any_request(build_client, job_id):
+    handler, state = make_claim_backend()
+    collie = build_client(handler)
+    with pytest.raises(ValueError):
+        await collie.streaming.protect_buffered(
+            input="My e-mail is anna@example.com",
+            raw_stream_factory=make_factory(["never"], state),
+            input_result=stand_in_result(job_id=job_id),
+        )
+    assert state["requests"] == [] and state["factory_calls"] == 0
+
+
+@pytest.mark.asyncio
+async def test_buffered_result_without_stand_ins_or_a_job_id_is_still_accepted(build_client):
+    handler, state = make_claim_backend()
+    collie = build_client(handler)
+    result = await collie.streaming.protect_buffered(
+        input="My e-mail is anna@example.com",
+        raw_stream_factory=make_factory(["x"], state),
+        input_result=stand_in_result(pseudonymized=None, job_id=None),
+    )
+    assert result.job_id == "job_buf"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapper", ["stream", "buffered"])
+async def test_own_gate_with_stand_ins_refuses_before_the_provider(build_client, wrapper):
+    """The zero-argument factory closes over the original text: an own input
+    check that came back in stand-ins refuses, like a masked one, and
+    claims nothing."""
+    from collieai import MaskedInputError
+
+    created = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/jobs":
+            created.append(body_of(request))
+            return httpx.Response(202, json={"job_id": "job_mod"})
+        if request.method == "GET" and request.url.path == "/v1/jobs/job_mod":
+            return httpx.Response(200, json={"job_id": "job_mod", "status": "completed", "inbound_result": {
+                "allowed": True, "blocked": False, "triggered_rules": [],
+                "filtered_content": "My e-mail is lena@example.org", "pseudonymized": 1}})
+        return httpx.Response(404, json={"error": {"message": "nf", "type": "not_found"}})
+
+    collie = build_client(handler)
+    state = {"factory_calls": 0}
+    factory = make_factory(["never"], state)
+    with pytest.raises(MaskedInputError) as excinfo:
+        if wrapper == "stream":
+            await collect(collie.streaming.protect_stream(
+                input="My e-mail is anna@example.com", raw_stream_factory=factory))
+        else:
+            await collie.streaming.protect_buffered(
+                input="My e-mail is anna@example.com", raw_stream_factory=factory)
+    assert "stand-ins" in str(excinfo.value)
+    assert state["factory_calls"] == 0
+    assert [b.get("inbound_only") for b in created] == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids,expected", [
+    ({"conversation_id": "conv-1", "correlation_id": "corr-1"},
+     {"message_output": "x", "conversation_id": "conv-1", "correlation_id": "corr-1"}),
+    ({"conversation_id": "", "correlation_id": ""}, {"message_output": "x"}),
+])
+async def test_buffered_output_only_job_carries_its_ids_and_request_id(build_client, ids, expected):
+    """The output-only branch protect_buffered keeps without stand-ins: the
+    create body's ids (omitted when empty) and the create's request id."""
+    handler, state = make_claim_backend()
+
+    def with_rid(request: httpx.Request) -> httpx.Response:
+        resp = handler(request)
+        if request.method == "POST" and request.url.path == "/v1/jobs":
+            resp.headers["x-request-id"] = "rid-out"
+        return resp
+
+    collie = build_client(with_rid)
+    result = await collie.streaming.protect_buffered(
+        input="hi", raw_stream_factory=make_factory(["x"], state), check_input=False, **ids,
+    )
+    assert state["created_jobs"] == [expected]
+    assert result.job_id == "job_buf" and result.request_id == "rid-out"

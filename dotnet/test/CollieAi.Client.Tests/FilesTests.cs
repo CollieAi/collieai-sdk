@@ -86,6 +86,19 @@ public class FilesTests
     }
 
     [Fact]
+    public async Task A_retained_file_says_until_when()
+    {
+        var retained = FileJson.Replace("\"state\":\"uploaded\"", "\"state\":\"retained_flagged\"")
+            .Replace("}", ",\"retained_until\":\"2026-11-24T12:00:00Z\"}");
+        var (client, _) = TestClient.Create((_, _) => ResponseSpec.Ok(retained));
+        var got = await client.Files.GetAsync(FileId);
+        Assert.Equal("retained_flagged", got.State);
+        Assert.Equal(new DateTimeOffset(2026, 11, 24, 12, 0, 0, TimeSpan.Zero), got.RetainedUntil);
+        var (plain, _) = TestClient.Create((_, _) => ResponseSpec.Ok(FileJson));
+        Assert.Null((await plain.Files.GetAsync(FileId)).RetainedUntil);
+    }
+
+    [Fact]
     public async Task File_analysis_unavailable_on_its_code_only()
     {
         var (off, _) = TestClient.Create((_, _) =>

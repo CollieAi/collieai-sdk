@@ -1,9 +1,12 @@
 """moderate.input: verdict mapping, polling, failure handling, and request
 metadata/attribution."""
+import json
+import pathlib
+
 import httpx
 import pytest
 
-from collieai import CollieAPIError, CollieConnectionError, ModerationError
+from collieai import CollieAPIError, CollieConnectionError, HistoryUnsupported, ModerationError
 from conftest import body_of
 
 
@@ -642,3 +645,104 @@ async def test_output_invalid_knobs_fail_before_any_request(build_client):
     with pytest.raises(ValueError):
         await collie.moderate.output(response="hello", timeout_s=-1)
     assert "create_body" not in capture
+
+
+# --------------------------------------------------------------------------
+# history, pseudonymized, filtered_history (stand-ins on the jobs API)
+# --------------------------------------------------------------------------
+_HISTORY = json.loads(
+    (pathlib.Path(__file__).resolve().parents[2] / "conformance" / "history_cases.json").read_text()
+)
+
+
+def _job_handler(job, capture):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/jobs":
+            capture["create_body"] = body_of(request)
+            return httpx.Response(202, json={"job_id": "job_h", "status": "processing_inbound"})
+        if request.method == "GET" and request.url.path == "/v1/jobs/job_h":
+            return httpx.Response(200, json={"job_id": "job_h", **job})
+        return httpx.Response(404, json={"error": {"message": "nf", "type": "not_found"}})
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", _HISTORY["cases"], ids=lambda c: c["name"])
+async def test_history_cases(build_client, case):
+    """The shared vectors: what the input check's stand-in fields resolve to,
+    or the error they raise — identically in the three SDKs."""
+    capture = {}
+    collie = build_client(_job_handler(case["job"], capture))
+    history = _HISTORY["history"] if case["send_history"] else None
+    expect = case["expect"]
+    if "error" in expect:
+        with pytest.raises(CollieAPIError) as excinfo:
+            await collie.moderate.input(_HISTORY["prompt"], history=history)
+        assert excinfo.value.code == expect["error"]
+        assert isinstance(excinfo.value, HistoryUnsupported) is (expect["error"] == "history_unsupported")
+    else:
+        result = await collie.moderate.input(_HISTORY["prompt"], history=history)
+        assert result.allowed is expect["allowed"]
+        assert result.pseudonymized == expect["pseudonymized"]
+        assert result.filtered_history == expect["filtered_history"]
+    body = capture["create_body"]
+    if case["send_history"]:
+        assert body["history"] == _HISTORY["history"]
+    else:
+        assert "history" not in body
+
+
+@pytest.mark.asyncio
+async def test_an_empty_history_is_sent(build_client):
+    """Sent when given: an empty list is a history the server must answer for."""
+    capture = {}
+    job = {"status": "completed", "inbound_result": {
+        "allowed": True, "blocked": False, "pseudonymized": None, "filtered_history": None}}
+    collie = build_client(_job_handler(job, capture))
+    await collie.moderate.input("hi", history=[])
+    assert capture["create_body"]["history"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_empty_history_from_a_server_without_the_field_is_unsupported(build_client):
+    job = {"status": "completed", "inbound_result": {"allowed": True, "blocked": False}}
+    collie = build_client(_job_handler(job, {}))
+    with pytest.raises(HistoryUnsupported):
+        await collie.moderate.input("hi", history=[])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["user: hi", b"hi", {"role": "user", "content": "hi"}, [("user", "hi")], 7])
+async def test_a_history_that_is_not_a_list_of_turns_is_refused_before_any_request(build_client, history):
+    capture = {}
+    collie = build_client(_job_handler({"status": "completed"}, capture))
+    with pytest.raises(TypeError):
+        await collie.moderate.input("hi", history=history)
+    assert capture == {}
+
+
+@pytest.mark.asyncio
+async def test_history_is_sent_as_a_copy_of_the_turns(build_client):
+    """The body holds the turns as the call received them, not the caller's
+    objects (a tuple of mappings is a list on the wire)."""
+    capture = {}
+    turns = ({"role": "user", "content": "a"}, {"role": "assistant", "content": "b"})
+    job = {"status": "completed", "inbound_result": {
+        "allowed": True, "blocked": False, "pseudonymized": 0, "filtered_history": list(turns)}}
+    collie = build_client(_job_handler(job, capture))
+    result = await collie.moderate.input("hi", history=turns)
+    assert capture["create_body"]["history"] == list(turns)
+    assert result.filtered_history == list(turns)
+    assert result.filtered_history[0] is not turns[0]
+
+
+@pytest.mark.asyncio
+async def test_filtered_history_keeps_only_role_and_content(build_client):
+    job = {"status": "completed", "inbound_result": {
+        "allowed": True, "blocked": False, "pseudonymized": 1,
+        "filtered_history": [{"role": "user", "content": "x", "name": "n"}]}}
+    collie = build_client(_job_handler(job, {}))
+    result = await collie.moderate.input("hi", history=[{"role": "user", "content": "y"}])
+    assert result.filtered_history == [{"role": "user", "content": "x"}]
+

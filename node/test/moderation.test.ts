@@ -1,5 +1,7 @@
 import { test, expect } from "vitest";
-import { CollieApiError, ModerationError } from "../src/errors.js";
+import { readFileSync } from "node:fs";
+import { CollieApiError, HistoryUnsupported, ModerationError } from "../src/errors.js";
+import type { HistoryTurn } from "../src/types.js";
 import { makeClient, json, bodyOf, pathOf, type Handler } from "./helpers.js";
 
 function modHandler(opts: {
@@ -479,3 +481,116 @@ test("output invalid knobs fail before any request", async () => {
   ).rejects.toBeInstanceOf(Error);
   expect(capture.body).toBeUndefined();
 });
+
+// ---------------------------------------------------------------------------
+// history, pseudonymized, filteredHistory (stand-ins on the jobs API)
+// ---------------------------------------------------------------------------
+const HISTORY = JSON.parse(
+  readFileSync(new URL("../../conformance/history_cases.json", import.meta.url), "utf8"),
+) as {
+  prompt: string;
+  history: HistoryTurn[];
+  cases: Array<{
+    name: string;
+    send_history: boolean;
+    job: Record<string, unknown>;
+    expect: { error?: string; allowed?: boolean; pseudonymized?: number | null; filtered_history?: HistoryTurn[] | null };
+  }>;
+};
+
+function jobHandler(job: Record<string, unknown>, capture: { body?: Record<string, unknown> }): Handler {
+  return (url, init) => {
+    const path = pathOf(url);
+    const method = init.method ?? "GET";
+    if (method === "POST" && path === "/v1/jobs") {
+      capture.body = bodyOf(init);
+      return json(202, { job_id: "job_h" });
+    }
+    if (method === "GET" && path === "/v1/jobs/job_h") return json(200, { job_id: "job_h", ...job });
+    return json(404, { error: { message: "nf", type: "not_found" } });
+  };
+}
+
+for (const c of HISTORY.cases) {
+  test(`history case: ${c.name}`, async () => {
+    const capture: { body?: Record<string, unknown> } = {};
+    const collie = makeClient(jobHandler(c.job, capture));
+    const call = () =>
+      collie.moderate.input({ prompt: HISTORY.prompt, history: c.send_history ? HISTORY.history : undefined });
+    if (c.expect.error !== undefined) {
+      const err = await call().then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(CollieApiError);
+      expect((err as CollieApiError).code).toBe(c.expect.error);
+      expect(err instanceof HistoryUnsupported).toBe(c.expect.error === "history_unsupported");
+    } else {
+      const r = await call();
+      expect(r.allowed).toBe(c.expect.allowed);
+      expect(r.pseudonymized).toEqual(c.expect.pseudonymized);
+      expect(r.filteredHistory).toEqual(c.expect.filtered_history);
+    }
+    if (c.send_history) expect(capture.body?.history).toEqual(HISTORY.history);
+    else expect(capture.body).not.toHaveProperty("history");
+  });
+}
+
+test("an empty history is sent", async () => {
+  const capture: { body?: Record<string, unknown> } = {};
+  const job = { status: "completed", inbound_result: { allowed: true, blocked: false, pseudonymized: null, filtered_history: null } };
+  await makeClient(jobHandler(job, capture)).moderate.input({ prompt: "hi", history: [] });
+  expect(capture.body?.history).toEqual([]);
+});
+
+test("an empty history from a server without the field is unsupported", async () => {
+  const job = { status: "completed", inbound_result: { allowed: true, blocked: false } };
+  await expect(makeClient(jobHandler(job, {})).moderate.input({ prompt: "hi", history: [] })).rejects.toBeInstanceOf(
+    HistoryUnsupported,
+  );
+});
+
+test("a null history is not sent", async () => {
+  const capture: { body?: Record<string, unknown> } = {};
+  const job = { status: "completed", inbound_result: { allowed: true, blocked: false } };
+  const r = await makeClient(jobHandler(job, capture)).moderate.input({
+    prompt: "hi",
+    history: null as unknown as HistoryTurn[],
+  });
+  expect(capture.body).not.toHaveProperty("history");
+  expect(r.pseudonymized).toBeNull();
+});
+
+for (const [name, history] of [
+  ["a string", "user: hi"],
+  ["an object", { role: "user", content: "hi" }],
+  ["an array of arrays", [["user", "hi"]]],
+  ["an array with null", [null]],
+] as Array<[string, unknown]>) {
+  test(`a history that is ${name} is refused before any request`, async () => {
+    const capture: { body?: Record<string, unknown> } = {};
+    const collie = makeClient(jobHandler({ status: "completed" }, capture));
+    await expect(collie.moderate.input({ prompt: "hi", history: history as HistoryTurn[] })).rejects.toBeInstanceOf(
+      TypeError,
+    );
+    expect(capture.body).toBeUndefined();
+  });
+}
+
+test("history is sent as a copy of the turns and filteredHistory keeps role and content", async () => {
+  const capture: { body?: Record<string, unknown> } = {};
+  const turns: HistoryTurn[] = [{ role: "user", content: "a" }];
+  const job = {
+    status: "completed",
+    inbound_result: {
+      allowed: true,
+      blocked: false,
+      pseudonymized: 1,
+      filtered_history: [{ role: "user", content: "x", name: "n" }],
+    },
+  };
+  const r = await makeClient(jobHandler(job, capture)).moderate.input({ prompt: "hi", history: turns });
+  expect(capture.body?.history).toEqual(turns);
+  expect(r.filteredHistory).toEqual([{ role: "user", content: "x" }]);
+});
+

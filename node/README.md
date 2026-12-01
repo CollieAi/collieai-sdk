@@ -151,7 +151,8 @@ else if (cap.recommendedClientBehavior === "buffer_then_show") {
 Or pass `requireStreaming: true` to `protectStream` — it preflights and throws
 `BufferedFallbackRequired` / a `PreflightError` before calling your LLM.
 
-If your input policy MASKS the prompt, `protectStream`/`protectBuffered`
+If your input policy MASKS the prompt or replaces values in it with
+stand-ins, `protectStream`/`protectBuffered`
 throw `MaskedInputError` **before** your factory runs — the zero-arg factory
 closes over the original text, and streaming it would send unmasked content
 to your model. The recipe: gate manually with `moderate.input`, build the
@@ -215,6 +216,35 @@ for await (const event of session.streamEvents()) {       // auto-resumes from L
 For direct browser subscription, mint a short-lived, job-scoped token
 (`const st = await session.mintStreamToken()`) and open `new EventSource(st.url)`.
 
+## Stand-ins (preview)
+
+Under a stand-in rule the input check replaces personal data and secrets with
+realistic stand-ins — in the prompt and in the earlier turns you send as
+`history` — and the reply comes back with your values restored. Send your
+model only what the check returned:
+
+```ts
+// history: your transcript as your user saw it, HistoryTurn[]
+const result = await collie.moderate.input({ prompt: userPrompt, history, conversationId });
+const messages = [
+  ...(result.filteredHistory ?? history),
+  { role: "user", content: result.filteredText ?? userPrompt },
+];
+const reply = await collie.streaming.protectBuffered({
+  input: userPrompt,
+  inputResult: result,
+  rawStreamFactory: (signal) => modelDeltas(messages, signal),
+}); // reply.filteredText: your values restored
+```
+
+`result.pseudonymized` counts the values replaced (`null`: no rule enforces
+stand-ins — send your own turns). With `inputResult`, `protectBuffered` and
+`protectStream` claim the input check and restore the reply; the result is
+single-use across both, so choose before claiming (`requireStreaming: true` or
+preflight). `moderate.input`
+throws `HistoryUnsupported` when the server does not read `history` (the turns
+were not checked). See https://docs.collieai.io/sdks/node-sdk.
+
 ## Output moderation (text produced outside a wrapper)
 
 Use `moderate.output` for assistant text that never went through
@@ -276,7 +306,9 @@ Catch typed errors (all extend `CollieError`): `ChunkRetryExhausted`,
 `ConcurrentSessionUseError`, `ModerationError` (and its `ModerationTimeout`
 when `timeoutS` runs out, with `jobId`), `FileAnalysisUnavailable` (a
 `CollieApiError`: file analysis is off, or the server ignored the attachments),
-`CollieConnectionError`, `CollieApiError`.
+`HistoryUnsupported` (a `CollieApiError`: `moderate.input` sent `history` and
+the server does not read it), `MaskedInputError`, `CollieConnectionError`,
+`CollieApiError`.
 
 ## Develop
 

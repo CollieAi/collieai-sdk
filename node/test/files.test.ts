@@ -80,6 +80,13 @@ test("get and delete", async () => {
   expect(seen).toEqual([["GET", `/v1/files/${FILE.id}`], ["DELETE", `/v1/files/${FILE.id}`]]);
 });
 
+test("a retained file says until when", async () => {
+  const retained = { ...FILE, state: "retained_flagged", retained_until: "2026-11-24T12:00:00Z" };
+  const got = await makeClient(() => json(200, retained)).files.get(FILE.id);
+  expect([got.state, got.retainedUntil]).toEqual(["retained_flagged", "2026-11-24T12:00:00Z"]);
+  expect((await makeClient(() => json(200, FILE)).files.get(FILE.id)).retainedUntil).toBeNull();
+});
+
 test("file analysis unavailable on its code only", async () => {
   const bytes = new TextEncoder().encode("x");
   const off = makeClient(() => errorJson(422, "file_analysis_unavailable"));

@@ -210,7 +210,8 @@ If you'd rather not branch yourself, pass `require_streaming=True` to
 (policy must buffer) or a `PreflightError` (can't be served) **before** calling
 your LLM.
 
-If your input policy MASKS the prompt, `protect_stream`/`protect_buffered`
+If your input policy MASKS the prompt or replaces values in it with
+stand-ins, `protect_stream`/`protect_buffered`
 raise `MaskedInputError` **before** your factory runs — the zero-arg factory
 closes over the original text, and streaming it would send unmasked content
 to your model. The recipe: gate manually with `moderate.input`, build the
@@ -317,6 +318,35 @@ call `moderate.input` again (with the same context, if any) and open a new
 session with the fresh job id; `input_gate_unverifiable` means a policy pin is missing server-side — retry without the gate reference; `input_gate_claimed` means that gate was
 already consumed. `protect_stream` handles the stale re-gate for you — but only when it runs its own gate; with an external `input_result` the typed errors surface to your code by design.
 
+## Stand-ins (preview)
+
+Under a stand-in rule the input check replaces personal data and secrets with
+realistic stand-ins — in the prompt and in the earlier turns you send as
+`history` — and the reply comes back with your values restored. Send your
+model only what the check returned:
+
+```python
+result = await collie.moderate.input(
+    user_prompt, history=history, conversation_id=conversation_id,
+)  # history: your transcript as your user saw it, [{"role": ..., "content": ...}]
+messages = [
+    *(result.filtered_history if result.filtered_history is not None else history),
+    {"role": "user", "content": result.filtered_text if result.filtered_text is not None else user_prompt},
+]
+reply = await collie.streaming.protect_buffered(
+    input=user_prompt, input_result=result,
+    raw_stream_factory=lambda: model_deltas(messages),
+)  # reply.filtered_text: your values restored
+```
+
+`result.pseudonymized` counts the values replaced (`None`: no rule enforces
+stand-ins — send your own turns). With `input_result`, `protect_buffered` and
+`protect_stream` claim the input check and restore the reply; the result is
+single-use across both, so choose before claiming (`require_streaming=True` or
+preflight). `moderate.input`
+raises `HistoryUnsupported` when the server does not read `history` (the turns
+were not checked). See https://docs.collieai.io/sdks/python-sdk.
+
 ## Output moderation (text produced outside a wrapper)
 
 Use `moderate.output` for assistant text that never went through
@@ -368,7 +398,8 @@ Catch typed exceptions instead of parsing strings. A few you'll see:
 | `ModerationError` | `moderate.input` job failed/expired or timed out |
 | `ModerationTimeout` | a `ModerationError`: `timeout_s` ran out (`job_id` names the job) |
 | `FileAnalysisUnavailable` | a `CollieAPIError`: file analysis is off on this deployment, or the server ignored the attachments |
-| `MaskedInputError` | the wrapper's own gate MASKED the prompt — gate manually, build the factory over `filtered_text`, pass `input_result` |
+| `MaskedInputError` | the wrapper's own gate MASKED the prompt or replaced values with stand-ins — gate manually, build the factory over `filtered_text`, pass `input_result` |
+| `HistoryUnsupported` | `moderate.input` sent `history` and the server does not read it — the turns were not checked |
 
 All inherit from `CollieError`.
 

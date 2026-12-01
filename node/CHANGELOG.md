@@ -2,6 +2,17 @@
 
 All notable changes to the CollieAi Node SDK (`@collieai/sdk`).
 
+## [2.4.0] — 2026-12-01
+
+### Added
+
+- **Stand-ins on the jobs API (preview — the deployment must enable pseudonymization).** `moderate.input({ prompt, history: [{ role, content }, ...] })` sends the earlier turns you will give your model (sent only when given; a copy); the result's `filteredHistory` holds them in stand-in form and `pseudonymized` counts the values replaced (`null` when no rule enforces stand-ins — then send your own turns). New type `HistoryTurn`. With `history`, a result without the `pseudonymized` field throws `HistoryUnsupported` (a `CollieApiError`, code `history_unsupported`: the server did not read the turns), and an allowed result that reports stand-ins without the turns sent, role for role, throws `CollieApiError` with code `invalid_response`.
+- `protectBuffered({ ..., inputResult })` with stand-ins (`inputResult.pseudonymized` greater than 0) claims that input check — a job with `input_job_id`, created before the provider is called; its `input_gate_*` 409s surface to you — submits the whole reply to that job's `/response` and returns its result, with your values restored in `filteredText`. Without stand-ins it keeps its output-only job. Such a result without a `jobId` throws `TypeError` before any request.
+
+### Changed
+
+- `MaskedInputError`'s message names stand-ins as well as masks: the wrappers' own input check refuses an input with stand-ins, as it refuses a masked one.
+
 ## [2.3.0] — 2026-11-11
 
 ### Added

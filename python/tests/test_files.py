@@ -79,6 +79,14 @@ async def test_get_and_delete(build_client):
                                                       ("DELETE", f"/v1/files/{FILE['id']}")]
 
 
+async def test_a_retained_file_says_until_when(build_client):
+    retained = {**FILE, "state": "retained_flagged", "retained_until": "2026-11-24T12:00:00Z"}
+    collie = build_client(lambda request: httpx.Response(200, json=retained))
+    got = await collie.files.get(FILE["id"])
+    assert (got.state, got.retained_until) == ("retained_flagged", datetime(2026, 11, 24, 12, tzinfo=timezone.utc))
+    assert (await build_client(lambda request: httpx.Response(200, json=FILE)).files.get(FILE["id"])).retained_until is None
+
+
 async def test_file_analysis_unavailable_on_its_code_only(build_client, tmp_path):
     path = tmp_path / "a.txt"
     path.write_bytes(b"x")

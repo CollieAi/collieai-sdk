@@ -89,6 +89,7 @@ function toFileObject(d: Record<string, unknown>, status: number): FileObject {
     retain: d.retain === true,
     createdAt: d.created_at,
     expiresAt: str(d.expires_at),
+    retainedUntil: str(d.retained_until),
   };
 }
 

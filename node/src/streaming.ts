@@ -77,7 +77,15 @@ export interface ProtectStreamOptions {
    * deliberately NO automatic remedy on this path — the result may carry
    * a context the wrapper never saw, so the typed errors surface to your
    * code. The masked-input fail-closed is also exempt here: you
-   * demonstrably hold `filteredText` and own what the factory streams. */
+   * demonstrably hold `filteredText` and own what the factory streams.
+   * Under a stand-in rule, build the provider stream over
+   * `result.filteredHistory` and `result.filteredText`: the claimed session
+   * restores your values in the safe deltas. Without `inputResult`, an input
+   * with stand-ins throws `MaskedInputError`. A stand-in result is single-use
+   * across this wrapper and `protectBuffered`: choose before claiming
+   * (`requireStreaming: true` throws `BufferedFallbackRequired` before the
+   * claim, and `protectBuffered` then takes the same result); after
+   * `ChunkStreamingUnsupported`, run `moderate.input` again first. */
   inputResult?: InputModerationResult;
   requireStreaming?: boolean;
   flushIntervalS?: number;
@@ -93,12 +101,20 @@ export type ProtectBufferedOptions = Omit<
   /** A previously obtained input result to skip the duplicate input check
    * (its `originalText` must equal `input` and `allowed` must be true;
    * requires `checkInput` unset/true — combining with `checkInput: false`
-   * throws, same as on `protectStream`). Unlike the streaming path this
-   * is a TRUSTED-CLIENT reuse, not the claim protocol: the buffered path
-   * opens no streaming session and sends no `input_job_id`, so the server
-   * neither verifies nor consumes the result — no `input_gate_*` 409s can
-   * occur here, and freshness/single-use are the caller's
-   * responsibility. */
+   * throws, same as on `protectStream`). Without stand-ins this is a
+   * TRUSTED-CLIENT reuse, not the claim protocol: the buffered path sends the
+   * reply as an output-only job, so the server neither verifies nor consumes
+   * the result — no `input_gate_*` 409s, and freshness/single-use are the
+   * caller's responsibility.
+   *
+   * With stand-ins (`inputResult.pseudonymized` greater than 0) the reply
+   * must be restored from that input check, so the wrapper claims it as
+   * `protectStream` does — a job with `input_job_id`, created before the
+   * provider is called; its `input_gate_*` 409s surface to your code —
+   * submits the whole reply to that job's `/response`, and returns its
+   * result: `filteredText` holds the reply with your values restored. Such a
+   * result is single-use across both wrappers: after `protectStream` claimed
+   * it, run `moderate.input` again. */
   inputResult?: InputModerationResult;
 };
 
@@ -356,18 +372,19 @@ export function toSse(event: StreamEvent): string {
   return `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
-/** Fail closed when the wrapper's OWN input gate masked the prompt (round
- * 5): the provider factory closes over the ORIGINAL text, so proceeding
- * would stream unmasked content to the model. `!==` (not truthiness): a
- * full wipe to `""` is a real mask verdict. The `inputResult` path is
- * exempt — the caller demonstrably holds `filteredText`. */
+/** Fail closed when the wrapper's OWN input gate masked the prompt or
+ * replaced values in it with stand-ins (round 5): the provider factory
+ * closes over the ORIGINAL text, so proceeding would stream it to the model.
+ * `!==` (not truthiness): a full wipe to `""` is a real mask verdict. The
+ * `inputResult` path is exempt — the caller demonstrably holds
+ * `filteredText`. */
 function rejectMaskedInput(original: string, filtered: string | null): void {
   if (filtered !== null && filtered !== original) {
     throw new MaskedInputError(
-      "the input policy MASKED this prompt; the provider factory would " +
-        "stream the ORIGINAL (unmasked) text to the model. Call " +
-        "moderate.input yourself, build the provider stream over " +
-        "result.filteredText, and pass inputResult: result to the wrapper.",
+      "the input policy MASKED this prompt or replaced values in it with " +
+        "stand-ins; the provider factory would stream the ORIGINAL text to " +
+        "the model. Call moderate.input yourself, build the provider stream " +
+        "over result.filteredText, and pass inputResult: result to the wrapper.",
     );
   }
 }
@@ -881,6 +898,14 @@ export class StreamingClient {
           "the desired context.",
       );
     }
+    // A result that reports stand-ins is restored by claiming its input
+    // check, which needs that check's job id.
+    if (opts.inputResult && (opts.inputResult.pseudonymized ?? 0) > 0 && !opts.inputResult.jobId) {
+      throw new TypeError(
+        "inputResult reports stand-ins but has no jobId: the reply is restored " +
+          "only by claiming that input check.",
+      );
+    }
 
     // The INPUT-phase context verdict, surfaced on the result whether or not
     // the input blocked (a monitored/degraded context still allows the request).
@@ -917,6 +942,21 @@ export class StreamingClient {
       if (!opts.inputResult) rejectMaskedInput(opts.input, result.filteredText ?? null);
     }
 
+    // Stand-ins: the reply is restored only by
+    // the input check's own table, which a session claiming that check copies.
+    // Claimed BEFORE the provider runs, so a 409 costs no spend.
+    let claim: StreamingSession | null = null;
+    if (opts.inputResult && (opts.inputResult.pseudonymized ?? 0) > 0) {
+      claim = new StreamingSession(this.c, {
+        input: opts.input,
+        conversationId: opts.conversationId,
+        correlationId: opts.correlationId,
+        sdkOrigin: PROTECT_BUFFERED_ORIGIN,
+        inputJobId: opts.inputResult.jobId ?? undefined,
+      });
+      await claim.open();
+    }
+
     const controller = new AbortController();
     const provider = opts.rawStreamFactory(controller.signal);
     let iterator: AsyncIterator<string>;
@@ -941,20 +981,33 @@ export class StreamingClient {
     }
     const fullText = parts.join("");
 
-    const body: Record<string, unknown> = { message_output: fullText };
-    if (opts.conversationId) body.conversation_id = opts.conversationId;
-    if (opts.correlationId) body.correlation_id = opts.correlationId;
-    const { data, response } = await this.c._requestJson("POST", "/v1/jobs", {
-      sdkOrigin: PROTECT_BUFFERED_ORIGIN,
-      json: body,
-    });
-    const jobId = data.job_id as string | undefined;
-    if (!jobId) {
-      throw new CollieApiError("Job creation did not return a job_id", {
-        code: "invalid_response",
+    // Submit the full response for outbound filtering (no webhook), poll: to
+    // the claimed session's /response, or as an output-only job.
+    let jobId: string | undefined;
+    let requestId: string | null;
+    if (claim) {
+      jobId = claim.jobId as string;
+      requestId = claim.requestId;
+      await this.c._requestJson("POST", `/v1/jobs/${jobId}/response`, {
+        sdkOrigin: PROTECT_BUFFERED_ORIGIN,
+        json: { response: fullText },
       });
+    } else {
+      const body: Record<string, unknown> = { message_output: fullText };
+      if (opts.conversationId) body.conversation_id = opts.conversationId;
+      if (opts.correlationId) body.correlation_id = opts.correlationId;
+      const { data, response } = await this.c._requestJson("POST", "/v1/jobs", {
+        sdkOrigin: PROTECT_BUFFERED_ORIGIN,
+        json: body,
+      });
+      jobId = data.job_id as string | undefined;
+      if (!jobId) {
+        throw new CollieApiError("Job creation did not return a job_id", {
+          code: "invalid_response",
+        });
+      }
+      requestId = this.c._requestId(response);
     }
-    const requestId = this.c._requestId(response);
     const job = await this.c._pollJob(jobId, {
       sdkOrigin: PROTECT_BUFFERED_ORIGIN,
       terminal: BUFFERED_TERMINAL,

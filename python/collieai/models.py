@@ -75,6 +75,15 @@ class InputModerationResult(BaseModel):
     # extraction, detection and the decision they contribute. None on a job
     # without attachments. A raw mapping until the findings are typed.
     file_result: Optional[Dict[str, Any]] = None
+    # Stand-ins: the distinct values replaced in the prompt and ``history``;
+    # 0 when a stand-in rule enforces and found nothing; None when no rule
+    # enforces stand-ins (or the server does not report it).
+    pseudonymized: Optional[int] = None
+    # The ``history`` turns in stand-in form, oldest first, as
+    # ``{"role": ..., "content": ...}`` — send these to your model, then
+    # ``filtered_text``. None when no rule enforces stand-ins: send your own
+    # turns.
+    filtered_history: Optional[List[Dict[str, str]]] = None
 
 
 class FileObject(BaseModel):
@@ -91,6 +100,8 @@ class FileObject(BaseModel):
     retain: bool = False
     created_at: datetime
     expires_at: Optional[datetime] = None
+    # While ``state`` is ``retained_flagged``: kept for review until then.
+    retained_until: Optional[datetime] = None
 
 
 class OutputModerationResult(BaseModel):

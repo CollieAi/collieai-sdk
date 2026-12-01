@@ -88,20 +88,20 @@ _PREFLIGHT_ERRORS: "dict[str, type]" = {
 
 
 def _reject_masked_input(original: str, filtered: Optional[str]) -> None:
-    """Fail closed when the wrapper's OWN input gate masked the prompt
-    (round 5): the zero-arg provider factory closes over the ORIGINAL text,
-    so proceeding would stream unmasked content to the model — breaking the
-    documented promise that masked values never reach it. `!=` (not
-    truthiness): a full wipe to `""` is a real mask verdict. Only the
-    wrapper-owned gate is checked — the `input_result` path is exempt
-    because the caller demonstrably holds `filtered_text` and owns the
-    factory's contents."""
+    """Fail closed when the wrapper's OWN input gate masked the prompt or
+    replaced values in it with stand-ins (round 5): the zero-arg provider
+    factory closes over the ORIGINAL text, so proceeding would stream it to
+    the model — breaking the documented promise that masked or replaced
+    values never reach it. `!=` (not truthiness): a full wipe to `""` is a
+    real mask verdict. Only the wrapper-owned gate is checked — the
+    `input_result` path is exempt because the caller demonstrably holds
+    `filtered_text` and owns the factory's contents."""
     if filtered is not None and filtered != original:
         raise MaskedInputError(
-            "the input policy MASKED this prompt; the zero-arg provider "
-            "factory would stream the ORIGINAL (unmasked) text to the "
-            "model. Call moderate.input yourself, build the provider "
-            "stream over result.filtered_text, and pass "
+            "the input policy MASKED this prompt or replaced values in it "
+            "with stand-ins; the zero-arg provider factory would stream the "
+            "ORIGINAL text to the model. Call moderate.input yourself, build "
+            "the provider stream over result.filtered_text, and pass "
             "input_result=result to the wrapper."
         )
 
@@ -483,7 +483,15 @@ class StreamingClient:
         a context the wrapper never saw, so the typed errors surface to your
         code. The masked-input fail-closed is also exempt here: you
         demonstrably hold ``filtered_text`` and own what the factory
-        streams.
+        streams. Under a stand-in rule, build the provider stream over
+        ``result.filtered_history`` and ``result.filtered_text``: the claimed
+        session restores your values in the safe deltas. Without
+        ``input_result``, an input with stand-ins raises ``MaskedInputError``.
+        A stand-in result is single-use across this wrapper and
+        ``protect_buffered``: choose before claiming (``require_streaming=True``
+        raises ``BufferedFallbackRequired`` before the claim, and
+        ``protect_buffered`` then takes the same result); after
+        ``ChunkStreamingUnsupported``, run ``moderate.input`` again first.
 
         Argument validation (factory type, project, ``input_result``) happens
         synchronously here, before the iterator is returned, so misuse surfaces
@@ -826,12 +834,21 @@ class StreamingClient:
         Follows the same input-precheck + factory contract as
         ``protect_stream``: the provider is not called until the input
         passes. ``input_result`` requires ``check_input=True`` (combining it
-        with ``check_input=False`` raises, same as on ``protect_stream``) —
-        but unlike the streaming path it is a TRUSTED-CLIENT reuse, not the
-        claim protocol: the buffered path opens no streaming session and
-        sends no ``input_job_id``, so the server neither verifies nor
-        consumes the result — no ``input_gate_*`` 409s can occur here, and
-        freshness/single-use are the caller's responsibility.
+        with ``check_input=False`` raises, same as on ``protect_stream``).
+        Without stand-ins it is a TRUSTED-CLIENT reuse, not the claim
+        protocol: the buffered path sends the reply as an output-only job, so
+        the server neither verifies nor consumes the result — no
+        ``input_gate_*`` 409s, and freshness/single-use are the caller's
+        responsibility.
+
+        With stand-ins (``input_result.pseudonymized`` greater than 0) the
+        reply must be restored from that input check, so the wrapper claims
+        it as ``protect_stream`` does — a job with ``input_job_id``, created
+        before the provider is called; its ``input_gate_*`` 409s surface to
+        your code — submits the whole reply to that job's ``/response``, and
+        returns its result: ``filtered_text`` holds the reply with your
+        values restored. Such a result is single-use across both wrappers:
+        after ``protect_stream`` claimed it, run ``moderate.input`` again.
         """
         # Knob validation BEFORE any side effect: without this, an invalid
         # timeout_s would surface only in _poll_job — after the provider was
@@ -863,6 +880,13 @@ class StreamingClient:
                 "the wrapper can't verify the context matches the precomputed "
                 "result. Omit context when reusing an already-computed result, "
                 "or call moderate.input with the desired context."
+            )
+        # A result that reports stand-ins is restored by claiming its input
+        # check, which needs that check's job id.
+        if input_result is not None and (input_result.pseudonymized or 0) > 0 and not input_result.job_id:
+            raise ValueError(
+                "input_result reports stand-ins but has no job_id: the reply "
+                "is restored only by claiming that input check."
             )
 
         # 1. Input gate.
@@ -896,6 +920,21 @@ class StreamingClient:
             if input_result is None:
                 _reject_masked_input(input, result.filtered_text)
 
+        # Stand-ins: the reply is restored only
+        # by the input check's own table, which a session claiming that check
+        # copies. Claimed BEFORE the provider runs, so a 409 costs no spend.
+        claim: Optional[StreamingSession] = None
+        if input_result is not None and (input_result.pseudonymized or 0) > 0:
+            claim = StreamingSession(
+                self._c,
+                input=input,
+                conversation_id=conversation_id,
+                correlation_id=correlation_id,
+                sdk_origin=_PROTECT_BUFFERED_ORIGIN,
+                input_job_id=input_result.job_id,
+            )
+            await claim._create_job()
+
         # 2. Consume the entire provider response (factory runs once).
         provider = raw_stream_factory()
         iterator: Optional[AsyncIterator[str]] = None
@@ -916,21 +955,31 @@ class StreamingClient:
                 await _aclose_if_possible(provider)
         full_text = "".join(parts)
 
-        # 3. Submit the full response for outbound filtering (no webhook), poll.
-        body: Dict[str, Any] = {"message_output": full_text}
-        if conversation_id:
-            body["conversation_id"] = conversation_id
-        if correlation_id:
-            body["correlation_id"] = correlation_id
-        data, resp = await self._c._request_json(
-            "POST", "/v1/jobs", json=body, sdk_origin=_PROTECT_BUFFERED_ORIGIN
-        )
-        job_id = data.get("job_id")
-        if not job_id:
-            raise CollieAPIError(
-                "Job creation did not return a job_id", code="invalid_response"
+        # 3. Submit the full response for outbound filtering (no webhook), poll:
+        #    to the claimed session's /response, or as an output-only job.
+        if claim is not None:
+            job_id, request_id = claim.job_id, claim.request_id
+            await self._c._request_json(
+                "POST",
+                f"/v1/jobs/{job_id}/response",
+                json={"response": full_text},
+                sdk_origin=_PROTECT_BUFFERED_ORIGIN,
             )
-        request_id = self._c._request_id(resp)
+        else:
+            body: Dict[str, Any] = {"message_output": full_text}
+            if conversation_id:
+                body["conversation_id"] = conversation_id
+            if correlation_id:
+                body["correlation_id"] = correlation_id
+            data, resp = await self._c._request_json(
+                "POST", "/v1/jobs", json=body, sdk_origin=_PROTECT_BUFFERED_ORIGIN
+            )
+            job_id = data.get("job_id")
+            if not job_id:
+                raise CollieAPIError(
+                    "Job creation did not return a job_id", code="invalid_response"
+                )
+            request_id = self._c._request_id(resp)
         job = await self._c._poll_job(
             job_id,
             sdk_origin=_PROTECT_BUFFERED_ORIGIN,

@@ -14,13 +14,14 @@ from __future__ import annotations
 import asyncio
 import math
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence
 
 from ._pacing import PollPacer
 from .errors import (
     CollieAPIError,
     CollieError,
     FileAnalysisUnavailable,
+    HistoryUnsupported,
     ModerationError,
     ModerationTimeout,
 )
@@ -46,6 +47,9 @@ _TERMINAL_FAILURE = {"failed", "expired"}
 # message_output-only job is the same job shape.
 _TERMINAL_OUTPUT_VERDICT = frozenset({"completed", "outbound_blocked"})
 _TERMINAL_OUTPUT_FAILURE = frozenset({"failed", "expired"})
+# `pseudonymized` absent from the inbound result: the server did not read
+# `history`.
+_ABSENT = object()
 
 
 def _assert_json_safe_context(value: Any, path: str = "context") -> None:
@@ -98,6 +102,7 @@ class ModerationClient:
         self,
         prompt: Optional[str] = None,
         *,
+        history: Optional[Sequence[Mapping[str, str]]] = None,
         context: Any = None,
         context_format: Optional[str] = None,
         project_id: Optional[str] = None,
@@ -135,10 +140,25 @@ class ModerationClient:
         Raises :class:`FileAnalysisUnavailable` when the deployment does not
         analyze files, and :class:`ModerationTimeout` (a
         :class:`ModerationError`) when ``timeout_s`` runs out.
+
+        ``history`` is the earlier turns you will send your model with this
+        prompt, oldest first, as your user saw them —
+        ``[{"role": "user", "content": "..."}, ...]`` with the roles
+        ``system``, ``developer``, ``user`` and ``assistant``. Under a stand-in
+        rule they come back as ``result.filtered_history`` and the prompt as
+        ``result.filtered_text``: send your model those two, never your own
+        text. ``result.pseudonymized`` counts the values replaced; when it is
+        ``None`` no rule enforces stand-ins and ``filtered_history`` is
+        ``None`` too — send your own turns. With ``history``, raises
+        :class:`HistoryUnsupported` when the server does not read it (the
+        turns were not checked), and :class:`CollieAPIError` with code
+        ``invalid_response`` when an allowed result reports stand-ins without
+        the turns sent.
         """
         self._c._check_project(project_id)
         return await self._run(
             prompt,
+            history=history,
             context=context,
             context_format=context_format,
             conversation_id=conversation_id,
@@ -177,6 +197,11 @@ class ModerationClient:
         job carrying one is rejected with 400). Context-aware output
         filtering is ``protect_buffered`` / ``protect_stream``, where the
         input pass carries it.
+
+        This check has no input, so it restores nothing: a stand-in in
+        ``response`` stays a stand-in (a stand-in rule acts as a mask rule
+        here). Replies to a prompt checked with stand-ins go through
+        ``protect_buffered`` / ``protect_stream`` with ``input_result``.
         """
         self._c._check_project(project_id)
         # Knob validation BEFORE the job is created (fail fast, no side effects).
@@ -288,6 +313,7 @@ class ModerationClient:
         self,
         prompt: Optional[str],
         *,
+        history: Optional[Sequence[Mapping[str, str]]] = None,
         context: Any = None,
         context_format: Optional[str] = None,
         conversation_id: Optional[str],
@@ -303,6 +329,7 @@ class ModerationClient:
         # Knob validation BEFORE the job is created (fail fast, no side effects).
         PollPacer.validate(poll_interval_s, timeout_s)
         attachments = _validate_attachments(prompt, attachments)
+        turns = _copy_history(history)
         started = self._c._monotonic()
         # Omit empty strings, not just None: at the SDK boundary "" == unset.
         body: Dict[str, Any] = (
@@ -339,6 +366,9 @@ class ModerationClient:
             body["context"] = context
         if context_format:
             body["context_format"] = context_format
+        if turns is not None:
+            # Sent only when given — an empty list included.
+            body["history"] = turns
         if conversation_id:
             body["conversation_id"] = conversation_id
         if correlation_id:
@@ -409,6 +439,7 @@ class ModerationClient:
                 result = self._to_result(
                     prompt, job_id, request_id or self._c._request_id(jresp), jdata,
                     attachments_sent=bool(attachments),
+                    history=turns,
                 )
                 self._c._debug(
                     "moderate.input",
@@ -439,6 +470,7 @@ class ModerationClient:
         jdata: Dict[str, Any],
         *,
         attachments_sent: bool = False,
+        history: Optional[List[Dict[str, Any]]] = None,
     ) -> InputModerationResult:
         # A terminal job with a malformed inbound_result / triggered_rules must
         # surface as a typed error, not a raw AttributeError / ValidationError.
@@ -494,6 +526,9 @@ class ModerationClient:
                     f"job {job_id} finished its input check without a file_result",
                     code="file_result_missing",
                 )
+            pseudonymized, filtered_history = _privacy_fields(
+                job_id, inbound, history, allowed=allowed
+            )
             return InputModerationResult(
                 allowed=allowed,
                 blocked=not allowed,
@@ -506,6 +541,8 @@ class ModerationClient:
                 blocked_by=jdata.get("blocked_by"),
                 context=context,
                 file_result=file_result if isinstance(file_result, dict) else None,
+                pseudonymized=pseudonymized,
+                filtered_history=filtered_history,
             )
         except CollieError:
             raise
@@ -528,3 +565,63 @@ def _validate_attachments(prompt: Optional[str], attachments: Optional[Sequence[
     if any(not isinstance(f, str) or not f for f in files):
         raise ValueError("attachments must be non-empty file id strings")
     return files
+
+
+def _copy_history(history: Optional[Sequence[Mapping[str, str]]]) -> Optional[List[Dict[str, Any]]]:
+    """The turns as this call sends them: a copy, since the caller's list may
+    change while the call runs. Refused locally when it is not a list of
+    mappings; the server validates the roles and the content."""
+    if history is None:
+        return None
+    if isinstance(history, (str, bytes)) or not isinstance(history, Sequence):
+        raise TypeError("history must be a list of {'role': ..., 'content': ...} turns")
+    if not all(isinstance(turn, Mapping) for turn in history):
+        raise TypeError("each history turn must be a mapping with 'role' and 'content'")
+    return [dict(turn) for turn in history]
+
+
+def _privacy_fields(
+    job_id: str,
+    inbound: Dict[str, Any],
+    history: Optional[List[Dict[str, Any]]],
+    *,
+    allowed: bool,
+) -> "tuple[Optional[int], Optional[List[Dict[str, str]]]]":
+    """`pseudonymized` and `filtered_history` of an input check (stand-ins on
+    the jobs API), parsed strictly — a ValueError is `invalid_response` — and
+    checked against the `history` this call sent, so no caller falls back to
+    its own turns by mistake: a result without the `pseudonymized` key comes
+    from a server that dropped the turns unread; an allowed result that
+    reports stand-ins (a count, 0 included) must carry the turns sent, role
+    for role; turns beside a null or missing count are malformed whatever was
+    sent. A blocked result carries no turns: the model is not called."""
+    count = inbound.get("pseudonymized", _ABSENT)
+    turns = inbound.get("filtered_history")
+    if count is not _ABSENT and count is not None and (type(count) is not int or count < 0):
+        raise ValueError("pseudonymized is not a count")
+    if turns is not None and not (
+        isinstance(turns, list)
+        and all(
+            isinstance(t, dict) and isinstance(t.get("role"), str) and isinstance(t.get("content"), str)
+            for t in turns
+        )
+    ):
+        raise ValueError("filtered_history is not a list of turns")
+    if turns is not None and (count is _ABSENT or count is None):
+        # Turns come back only beside a count: null means no stand-in rule
+        # enforced, and then there are no turns in stand-in form to send.
+        raise ValueError("filtered_history without a count")
+    if history is not None:
+        if count is _ABSENT:
+            raise HistoryUnsupported(
+                f"job {job_id}: the server did not read history — the turns were not checked",
+                code="history_unsupported",
+            )
+        if allowed and count is not None and (
+            turns is None or [t["role"] for t in turns] != [t.get("role") for t in history]
+        ):
+            raise ValueError("stand-ins reported without the turns sent")
+    return (
+        None if count is _ABSENT else count,
+        None if turns is None else [{"role": t["role"], "content": t["content"]} for t in turns],
+    )

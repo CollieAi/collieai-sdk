@@ -2,6 +2,17 @@
 
 All notable changes to the CollieAi .NET SDK (`CollieAi.Client`).
 
+## [2.4.0] — 2026-12-01
+
+### Added
+
+- **Stand-ins on the jobs API (preview — the deployment must enable pseudonymization).** `InputModerationRequest.History` (a list of `HistoryTurn { Role, Content }`) sends the earlier turns you will give your model (sent only when set; a copy); `InputModerationResult.FilteredHistory` holds them in stand-in form and `Pseudonymized` counts the values replaced (`null` when no rule enforces stand-ins — then send your own turns). With `History`, a result without the `pseudonymized` field throws `HistoryUnsupportedException` (a `CollieApiException`, code `history_unsupported`: the server did not read the turns), and an allowed result that reports stand-ins without the turns sent, role for role, throws `CollieApiException` with code `invalid_response`.
+- `ProtectBufferedAsync` with an `InputResult` that reports stand-ins (`Pseudonymized` greater than 0) claims that input check — a job with `input_job_id`, created before the provider is called; its `input_gate_*` 409s surface to you — submits the whole reply to that job's `/response` and returns its result, with your values restored in `FilteredText`. Without stand-ins it keeps its output-only job. Such a result without a `JobId` throws `ArgumentException` before any request.
+
+### Changed
+
+- `MaskedInputException`'s message names stand-ins as well as masks: the wrappers' own input check refuses an input with stand-ins, as it refuses a masked one.
+
 ## [2.3.0] — 2026-11-11
 
 ### Added

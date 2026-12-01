@@ -17,6 +17,7 @@ export * from "./errors.js";
 export type {
   TriggeredRule,
   FileObject,
+  HistoryTurn,
   InputModerationResult,
   OutputModerationResult,
   ContextModerationResult,

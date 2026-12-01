@@ -77,6 +77,15 @@ internal sealed class JobCreateBody
     public List<AttachmentRefDto>? Attachments { get; set; }
     public DateTimeOffset? ClientDeadlineAt { get; set; }
     public DateTimeOffset? ClientNow { get; set; }
+    // Stand-ins: the earlier turns sent with MessageInput ({role, content}
+    // via the snake_case policy). Null is omitted; an empty list is sent.
+    public IReadOnlyList<HistoryTurn>? History { get; set; }
+}
+
+// POST /v1/jobs/{id}/response — the reply of a job awaiting it.
+internal sealed class JobResponseBody
+{
+    public string Response { get; set; } = "";
 }
 
 internal sealed class AttachmentRefDto
@@ -136,6 +145,7 @@ internal sealed class FileObjectDto
     public bool Retain { get; set; }
     public DateTimeOffset? CreatedAt { get; set; }
     public DateTimeOffset? ExpiresAt { get; set; }
+    public DateTimeOffset? RetainedUntil { get; set; }
 }
 
 internal sealed class ContextResultDto
@@ -162,6 +172,12 @@ internal sealed class FilterResultDto
     public string? BlockMessage { get; set; }
     public string? FilteredContent { get; set; }
     public List<TriggeredRuleDto>? TriggeredRules { get; set; }
+    // Stand-ins (input only). Raw JsonElements, NOT int?/list: the key's
+    // ABSENCE (ValueKind Undefined) is information distinct from null — a
+    // server that did not read the history — and a bad type must be refused
+    // by the strict parse in ModerationClient, not by the deserializer.
+    public JsonElement Pseudonymized { get; set; }
+    public JsonElement FilteredHistory { get; set; }
 }
 
 internal sealed class ChunkResponseDto

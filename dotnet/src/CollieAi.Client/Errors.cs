@@ -128,12 +128,13 @@ public sealed class ProviderStreamFactoryRequiredException : CollieException
     public ProviderStreamFactoryRequiredException(string message) : base(message) { }
 }
 
-/// <summary>The input policy MASKED this prompt, and the provider factory
-/// cannot receive the masked text — proceeding would send the ORIGINAL prompt
-/// to the model. Remedy: call <c>Moderation.CheckInputAsync</c> yourself,
-/// build the stream over <c>result.FilteredText</c> (it can legitimately be
-/// <c>""</c> — a full wipe), and pass <c>InputResult = result</c> — that path
-/// is exempt because the caller demonstrably holds the filtered text.</summary>
+/// <summary>The input policy MASKED this prompt or replaced values in it with
+/// stand-ins, and the provider factory cannot receive the filtered text —
+/// proceeding would send the ORIGINAL prompt to the model. Remedy: call
+/// <c>Moderation.CheckInputAsync</c> yourself, build the stream over
+/// <c>result.FilteredText</c> (it can legitimately be <c>""</c> — a full
+/// wipe), and pass <c>InputResult = result</c> — that path is exempt because
+/// the caller demonstrably holds the filtered text.</summary>
 public sealed class MaskedInputException : CollieException
 {
     /// <summary>Initializes a new instance with a message.</summary>
@@ -315,6 +316,22 @@ public sealed class FileAnalysisUnavailableException : CollieApiException
     /// <summary>Initializes a new instance with the wire status/code.</summary>
     public FileAnalysisUnavailableException(string message, int? statusCode = null, string? code = null)
         : base(message, statusCode, code)
+    {
+    }
+}
+
+/// <summary>
+/// <c>CheckInputAsync</c> was given <c>History</c>, and the server answered
+/// without a <c>pseudonymized</c> field: it does not read the history (a
+/// server without stand-ins on the jobs API, or a job settled before it), so
+/// the turns were not checked. Do not send them to your model as if they had
+/// been. Code <c>history_unsupported</c>.
+/// </summary>
+public sealed class HistoryUnsupportedException : CollieApiException
+{
+    /// <summary>Initializes a new instance with the wire code.</summary>
+    public HistoryUnsupportedException(string message, string? code = null)
+        : base(message, code: code)
     {
     }
 }

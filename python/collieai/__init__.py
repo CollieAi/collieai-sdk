@@ -28,6 +28,7 @@ from .errors import (
     CollieError,
     ConcurrentSessionUseError,
     FileAnalysisUnavailable,
+    HistoryUnsupported,
     ModerationError,
     ModerationTimeout,
     PlanNotEntitled,
@@ -113,6 +114,7 @@ __all__ = [
     "ChunkResolutionUnavailable",
     "ConcurrentSessionUseError",
     "FileAnalysisUnavailable",
+    "HistoryUnsupported",
     "ModerationError",
     "ModerationTimeout",
 ]
